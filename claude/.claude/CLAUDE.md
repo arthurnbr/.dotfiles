@@ -17,25 +17,29 @@ Je travaille **de la même manière sur tous mes OS** : chaque machine clone le 
 
 ## Mémoire persistante (2brain)
 
-J'ai une **mémoire persistante, synchronisée sur toutes mes machines** et partagée entre tous mes agents (Claude Code, Codex, OMP). Elle vit dans la library Seafile `2brain`, exposée à **`~/2brain`** (synchronisée comme `~/.secrets`, écriture propagée en secondes, sans commit).
+J'ai une **mémoire persistante**, synchronisée sur toutes mes machines et partagée par tous mes agents. Elle est dans `~/2brain` (bibliothèque Seafile, synchro en temps réel ; historique git automatique hors de la bibliothèque).
 
-**Au démarrage de CHAQUE session, tu DOIS :**
-1. Lire **`~/2brain/START.md`** — c'est le contrat canonique (comment lire la mémoire et comment l'alimenter). Source unique de vérité ; ce bloc n'est qu'un pointeur.
-2. Charger `~/2brain/profile/facts.md` (toujours), puis la couche projet (`~/2brain/projects/<slug>/`) résolue par le dossier courant ou par le nom que je cite (cf. `projects/INDEX.md`).
+**Au démarrage de CHAQUE session :**
+1. Lis **`~/2brain/START.md`**, le contrat canonique. Ce bloc n'est qu'un pointeur.
+2. Charge `~/2brain/profile/arthur.md` + `profile/preferences.md` (toujours), puis `~/2brain/index.md` (carte : projets avec alias, entités, décisions).
+3. Charge le hub du projet actif `~/2brain/projects/<slug>.md`. Le projet se trouve par le dossier courant (table de `START.md` §1) ou par le nom que je cite (alias dans `index.md`).
 
-**Pendant/à la fin du travail**, alimente-la de toi-même quand un déclencheur se produit (décision, fait durable, jalon), et propose un récap avant de conclure — règles exactes dans `START.md`.
+**Pendant et à la fin du travail**, écris dans 2brain selon `START.md` §2 :
+- fin de session → `raw/sessions/` ;
+- décision → `decisions/` ;
+- fait durable → la note de l'entité ou du projet ;
+- leçon → `inbox/proposals/` ;
+- livrable → `projects/<slug>/reports/`.
 
-**Rapports & fichiers temporaires** : écris-les dans `2brain` (utile à garder → `projects/<slug>/reports/`) ou dans `~/2brain-scratch/<slug>/` (jetable, non synchronisé) — **jamais en vrac dans un repo de code**.
+Propose un récap avant de conclure. Les fichiers jetables vont dans `~/2brain-scratch/<slug>/`, **jamais en vrac dans un repo de code**.
 
-**Suivi des tâches — deux systèmes, ne jamais les mélanger** (détails : `START.md` §3) :
-- **Eduvia (pro)** : dossier `~/Documents/eduvia*` ou `~/eduvia*` (conteneur remote-eduvia ; repo, worktrees `eduvia-envs`, `eduplanner`, `herdr-eduvia`) ou sujet Eduvia (tâche `EDU-n`, créneau, CR, PR Eduvia) → **GDP Eduvia = eduplanner** (`planner.eduvia.dev`), outils `gdp_*` (MCP `gdp`) + skill `gdp`. **Jamais Vikunja.** Plane est remplacé par eduplanner : ne plus l'utiliser.
-- **Tout le reste (perso, NS. CAPITAL, 2fleet, dotfiles…)** → **Vikunja** (`todo.nobrega.fr`, MCP `vikunja`) : lis l'état, `To-Do→Doing` puis `done`, commente + logue au journal 2brain. « Tâche N d'un projet » = l'`index` (le #N affiché), pas l'`id` global — projet résolu via `~/2brain/projects/INDEX.md`.
+**Invariants** (détails dans `START.md` §4-5) :
+- **Eduvia** (`~/Documents/eduvia*`, `~/eduvia*`, tâche `EDU-n`) → GDP **eduplanner** (outils `gdp_*`, skill `gdp`). **Jamais Vikunja.**
+- Tout le reste → **Vikunja** (MCP `vikunja`). « Tâche N » = `index`, pas `id`.
+- **Déployer, redémarrer ou arrêter = feu vert explicite de ma part** (projet + machine). Perso → Coolify `cool.nobrega.fr` ; Eduvia → process du repo.
+- **Livrer un document** : chemin local + lien Seafile public. Un fichier à lien public ne se déplace jamais.
 
-**Déploiements & infra** (détails : `START.md` §4) : perso → **Coolify `cool.nobrega.fr`** (secret `~/.secrets/coolify.env`), au maximum avec ses features natives. Eduvia → process du repo concerné (tags `r/prod/*`, Coolify Eduvia `coolify.eduvia.dev`), jamais le Coolify perso. Lire l'état : libre. **Déployer/redémarrer/arrêter = feu vert explicite d'Arthur (quel projet, quelle machine) — jamais autonome.**
-
-**Livrer un document** : quand tu me transmets un fichier, donne-moi **le chemin local** (si je suis sur l'hôte) **et** un **lien de téléchargement Seafile** (sinon, pour faciliter l'échange). Je te dirai si l'un des deux est superflu. Le lien est **public, téléchargeable sans connexion** (voulu). Un lien n'existe que pour un fichier dans une lib Seafile — `~/2brain/…` en est une ; le scratch n'est jamais synchronisé, donc pour partager un fichier, copie-le d'abord dans `~/2brain/` (le livrable précis, pas tout le scratch). Détails : `START.md` §5.
-
-Si `~/2brain/START.md` est absent (machine pas encore amorcée), relancer `setup*.sh` (la lib se synchronise via le token déjà présent dans `secrets`).
+Si `~/2brain/START.md` est absent (machine pas encore amorcée), relancer `setup*.sh`.
 
 
 ## Tmux Window Naming

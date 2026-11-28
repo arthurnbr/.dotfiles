@@ -89,16 +89,16 @@ online agents via MCP). Any agent reads it at session start and feeds it as it w
 always knows Arthur's context (identity, projects, decisions, preferences) and has a place to
 drop reports/temp files instead of polluting code repos.
 
-- **Storage** — a dedicated Seafile library `2brain`, auto-synced on **every** machine like
-  `secrets`, exposed at **`~/2brain`** (symlink → its checkout). Writes propagate in seconds,
-  no commit. Throwaway work goes to `~/2brain-scratch/` (local, never synced).
-- **Canonical contract** — `~/2brain/START.md` is the single source of truth (how to read the
-  memory, how to feed it). Per-agent files are thin pointers: the `2brain` block in `CLAUDE.md`,
-  the same in Codex `AGENTS.md`, and the OMP `2brain` skill.
-- **Structure** — `profile/` (global, always loaded) + `projects/<slug>/`, each with
-  `facts` / `journal` / `reports`. `projects/INDEX.md` is the catalog + alias map.
-- **Bootstrap** — `setup*.sh` syncs the `2brain` lib (token already in `secrets`), lays down
-  `~/2brain` + `~/2brain-scratch`. Design spec: `docs/2026-08-14-2brain-memory-design.md`.
+- **Storage** : a dedicated Seafile library `2brain`, auto-synced on **every** machine like `secrets` and exposed at **`~/2brain`**. Writes propagate in seconds. History lives in a git repo kept outside the library (`~/.local/share/2brain.git`, auto-commits from one machine). Throwaway work goes to `~/2brain-scratch/` (local, never synced).
+- **Canonical contract** : `~/2brain/START.md`. Per-agent files are thin pointers: the `2brain` block in `CLAUDE.md`, the same in Codex/OMP `AGENTS.md`, and the `2brain` skill.
+- **Structure (v2, 2026-11-28)** : notes are filed by *nature*, never by subject. Subjects are connected with `[[links]]`, and it opens as an Obsidian vault.
+  - Core: `profile/` (always loaded), `index.md` (generated map).
+  - Hubs: `projects/<slug>.md`, with deliverables in `projects/<slug>/reports/`.
+  - Knowledge: `entities/`, `notes/`, `sources/`, `decisions/`, `lessons/`.
+  - Raw material: `raw/sessions/` (immutable episodes), `inbox/proposals/`, `journal/` (written by the nightly dream).
+  - Typed YAML frontmatter everywhere, templates in `_meta/templates/`.
+- **Bootstrap** : `setup*.sh` syncs the `2brain` lib (the token is already in `secrets`) and lays down `~/2brain` + `~/2brain-scratch`.
+- **Design** : `~/2brain/projects/2brain/reports/2026-11-28-architecture-cible-v2.md` (v2). The v1 spec is `docs/2026-08-14-2brain-memory-design.md`.
 
 ## Wallpaper Engine (live wallpapers, Omarchy)
 
