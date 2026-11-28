@@ -32,3 +32,19 @@ grep -v -E '^(OTEL_EXPORTER_OTLP_TRACES_ENDPOINT|OTEL_EXPORTER_OTLP_TRACES_HEADE
 rm -f "$tmp"
 chmod 600 "$OMP_ENV"
 echo "langfuse-agents: OMP -> $LANGFUSE_HOST (traces, contenu complet)"
+
+# ── Codex ──────────────────────────────────────────────────────────────────────
+# Plugin officiel (hook Stop). Les clés sont injectées au lancement par la fonction zsh `codex`.
+# Au premier tour, Codex peut demander d'approuver le « Langfuse Stop hook ».
+if command -v codex >/dev/null 2>&1; then
+  CFG="$HOME/.codex/config.toml"
+  codex plugin marketplace add langfuse/codex-observability-plugin >/dev/null 2>&1 || true
+  codex plugin add tracing@codex-observability-plugin >/dev/null 2>&1 || true
+  touch "$CFG"
+  if ! grep -q '^\[features\]' "$CFG"; then
+    printf '[features]\nhooks = true\n\n%s' "$(cat "$CFG")" > "$CFG"
+  elif ! grep -q '^hooks *= *true' "$CFG"; then
+    echo "langfuse-agents: ajoute « hooks = true » sous [features] dans $CFG" >&2
+  fi
+  echo "langfuse-agents: Codex -> plugin tracing@codex-observability-plugin"
+fi

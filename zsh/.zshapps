@@ -63,3 +63,16 @@ fi
 omp() {
   OTEL_RESOURCE_ATTRIBUTES="$(agent-context 2>/dev/null)" command omp "$@"
 }
+
+# codex : plugin Langfuse (hook Stop, tracing@codex-observability-plugin). Le plugin lit ses clés dans
+# l'environnement : elles ne sont exportées que pour le process codex, avec le contexte de session.
+codex() {
+  if [ -r "$HOME/.secrets/langfuse.env" ]; then
+    (
+      set -a; . "$HOME/.secrets/langfuse.env"; set +a
+      TRACE_TO_LANGFUSE=true OTEL_RESOURCE_ATTRIBUTES="$(agent-context 2>/dev/null)" command codex "$@"
+    )
+  else
+    command codex "$@"
+  fi
+}
