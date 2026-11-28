@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Print an OTEL_RESOURCE_ATTRIBUTES value describing the current work context.
+
+Used by the `omp` zsh wrapper (and later other agents) so Langfuse can group traces
+by project and task. The collector in front of Langfuse copies these resource
+attributes onto every span (langfuse.trace.metadata.* + tags).
+
+  project : 2brain hub whose `cwd:` list contains the current directory (longest match)
+  task    : Eduvia task linked to the git branch (eduplanner /api/git/branch_task),
+            `travail-general` on dev/main, `sans-tache` otherwise. Fail-open, 1 s max.
+Zero dependency; never fails (prints what it could resolve).
+"""
+import json
+import os
+import re
+import socket
+import subprocess
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+GENERAL_BRANCHES = {"dev", "main", "master"}
+
+
+def git_branch() -> str:
+    try:
+        out = subprocess.run(["git", "branch", "--show-current"], capture_output=True, text=True, timeout=1)
+        return out.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def project_for(cwd: Path) -> str:
+    best, best_len = "", -1
+    for hub in (HOME / "2brain/projects").glob("*.md"):
+        try:
+            head = hub.read_text(encoding="utf-8").split("\n---", 1)[0]
+        except OSError:
+            continue
+        m = re.search(r"^cwd:\s*\[(.*)\]\s*$", head, re.M)
+        if not m:
+            continue
+        for raw in re.findall(r'"([^"]+)"|\'([^\']+)\'', m.group(1)):
+            p = Path(os.path.expanduser(raw[0] or raw[1])).resolve()
+            if (cwd == p or p in cwd.parents) and len(str(p)) > best_len:
+                best, best_len = hub.stem, len(str(p))
+    return best
+
+
+def eduvia_task(branch: str) -> tuple[str, str]:
+    if not branch:
+        return "", ""
+    if branch in GENERAL_BRANCHES:
+        return "travail-general", ""
+    env = {}
+    try:
+        for line in (HOME / ".secrets/eduplanner.env").read_text().splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.split("=", 1)
+                env[k.strip()] = v.strip().strip('"').strip("'")
+        url = env["EDUVIA_BASE_URL"].rstrip("/") + "/api/git/branch_task?" + urllib.parse.urlencode({"name": branch})
+        req = urllib.request.Request(url, headers={"Authorization": "Bearer " + env["EDUVIA_AGENT_TOKEN"]})
+        with urllib.request.urlopen(req, timeout=1) as r:
+            task = (json.load(r) or {}).get("task") or {}
+        return task.get("reference") or "sans-tache", task.get("title") or ""
+    except Exception:
+        return "", ""
+
+
+def enc(v: str) -> str:
+    return urllib.parse.quote(v, safe="/._-~")
+
+
+def main():
+    cwd = Path.cwd().resolve()
+    branch = git_branch()
+    project = project_for(cwd)
+    task, title = eduvia_task(branch) if project == "eduvia" else ("", "")
+    attrs = {"host.name": socket.gethostname(), "process.cwd": str(cwd)}
+    if branch:
+        attrs["vcs.ref.head.name"] = branch
+    if project:
+        attrs["lf.project"] = project
+    if task:
+        attrs["lf.task"] = task
+    if title:
+        attrs["lf.task_title"] = title
+    tags = [t for t in (project, task) if t]
+    if tags:
+        attrs["lf.tags"] = "|".join(tags)
+    print(",".join(f"{k}={enc(v)}" for k, v in attrs.items()))
+
+
+main()

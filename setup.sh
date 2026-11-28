@@ -174,6 +174,12 @@ if [ -x "$DOTFILES_DIR/bin/.local/bin/gitea-login" ]; then
   "$DOTFILES_DIR/bin/.local/bin/gitea-login" || true
 fi
 
+# Langfuse (observabilité des agents, ai.nobrega.fr) : no-op tant que ~/.secrets/langfuse.env est absent.
+if [ -x "$DOTFILES_DIR/bin/.local/bin/langfuse-agents" ]; then
+  echo "==> Wiring agents to Langfuse..."
+  "$DOTFILES_DIR/bin/.local/bin/langfuse-agents" || true
+fi
+
 echo ""
 echo "==> Done! Restart your shell or run: source ~/.zshrc"
 echo "==> For tmux plugins, open tmux and press: prefix + I"

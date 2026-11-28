@@ -57,3 +57,9 @@ fi
 if command -v mise &>/dev/null; then
   eval "$(mise activate zsh)"
 fi
+
+# omp : contexte de session pour Langfuse (projet, tâche Eduvia, branche, machine) en attributs de ressource OTel.
+# Non secret ; l'export lui-même (endpoint + clé) est dans ~/.omp/agent/.env (cf. bin/langfuse-agents).
+omp() {
+  OTEL_RESOURCE_ATTRIBUTES="$(agent-context 2>/dev/null)" command omp "$@"
+}
