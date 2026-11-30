@@ -1,0 +1,10 @@
+{
+  "_comment": "Copy the 'notion' entry into any MCP client's server map. Use an ABSOLUTE path to run.sh — MCP clients (OMP included) do not reliably expand ${HOME} in args. The wrapper loads NOTION_TOKEN from ~/.secrets/notion.env — no token in this file.",
+  "mcpServers": {
+    "notion": {
+      "type": "stdio",
+      "command": "sh",
+      "args": ["/home/arthur/.claude/mcp-servers/notion/run.sh"]
+    }
+  }
+}

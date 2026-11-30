@@ -140,6 +140,10 @@ if command -v jq >/dev/null 2>&1; then
          '.mcpServers[$name] = {type:"stdio", command:"node", args:[$s]}' \
          "$OMP_MCP" >"$tmp"; then mv "$tmp" "$OMP_MCP"; else rm -f "$tmp"; fi
   done
+  tmp="$(mktemp)"   # notion: npx wrapper that loads ~/.secrets/notion.env
+  if jq --arg s "$HOME/.claude/mcp-servers/notion/run.sh" \
+       '.mcpServers.notion = {type:"stdio", command:"sh", args:[$s]}' \
+       "$OMP_MCP" >"$tmp"; then mv "$tmp" "$OMP_MCP"; else rm -f "$tmp"; fi
   # Remote MCP servers: auth read at runtime from ~/.secrets (no secret lands in mcp.json).
   tmp="$(mktemp)"
   if jq '.mcpServers.gdp = {type:"http", url:"https://planner.eduvia.dev/api/mcp",

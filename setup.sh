@@ -86,6 +86,10 @@ if command -v jq >/dev/null 2>&1; then
          '.mcpServers[$name] = {type:"stdio", command:"node", args:[$s]}' \
          "$OMP_MCP" >"$tmp"; then mv "$tmp" "$OMP_MCP"; else rm -f "$tmp"; fi
   done
+  tmp="$(mktemp)"   # notion: npx wrapper that loads ~/.secrets/notion.env
+  if jq --arg s "$HOME/.claude/mcp-servers/notion/run.sh" \
+       '.mcpServers.notion = {type:"stdio", command:"sh", args:[$s]}' \
+       "$OMP_MCP" >"$tmp"; then mv "$tmp" "$OMP_MCP"; else rm -f "$tmp"; fi
 else
   echo "   (jq absent — ajoute les serveurs à la main, cf. ~/.claude/mcp-servers/*/mcp.example.json)"
 fi
