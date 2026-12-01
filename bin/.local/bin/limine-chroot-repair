@@ -108,7 +108,7 @@ say "Montage de l'ESP $ESP sur $MNT/boot"
 mount "$ESP" "$MNT/boot"; MOUNTED_ESP=1
 
 # Dans le chroot, root n'a pas ~/.local/bin dans son PATH : on résout le chemin absolu réel.
-REPAIR_URL="https://raw.githubusercontent.com/arthurnbr/.dotfiles/main/bin/.local/bin/limine-repair"
+REPAIR_URL="https://limine.nobrega.fr/limine-repair"
 repair=""
 for p in "$MNT"/usr/local/bin/limine-repair "$MNT"/usr/bin/limine-repair \
          "$MNT"/root/.local/bin/limine-repair "$MNT"/home/*/.local/bin/limine-repair; do
