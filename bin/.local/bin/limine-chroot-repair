@@ -108,12 +108,21 @@ say "Montage de l'ESP $ESP sur $MNT/boot"
 mount "$ESP" "$MNT/boot"; MOUNTED_ESP=1
 
 # Dans le chroot, root n'a pas ~/.local/bin dans son PATH : on résout le chemin absolu réel.
+REPAIR_URL="https://raw.githubusercontent.com/arthurnbr/.dotfiles/main/bin/.local/bin/limine-repair"
 repair=""
 for p in "$MNT"/usr/local/bin/limine-repair "$MNT"/usr/bin/limine-repair \
          "$MNT"/root/.local/bin/limine-repair "$MNT"/home/*/.local/bin/limine-repair; do
   [[ -x "$p" ]] && { repair="/${p#"$MNT"/}"; break; }
 done
-[[ -n "$repair" ]] || die "limine-repair introuvable dans le système monté ($MNT). Fais-le à la main : arch-chroot $MNT, puis 'limine-update && efibootmgr -o <Limine>,…'."
+if [[ -z "$repair" ]]; then
+  warn "limine-repair absent du système monté — tentative de téléchargement ($REPAIR_URL)"
+  if command -v curl >/dev/null && curl -fsSL "$REPAIR_URL" -o "$MNT/usr/local/bin/limine-repair"; then
+    chmod +x "$MNT/usr/local/bin/limine-repair"; repair="/usr/local/bin/limine-repair"
+    say "limine-repair téléchargé dans le système monté."
+  else
+    die "limine-repair introuvable et téléchargement impossible (pas de réseau ?). Manuel : arch-chroot $MNT, puis 'limine-update && efibootmgr -o <Limine>,…'."
+  fi
+fi
 
 # --- Réparer dans le chroot ---
 say "arch-chroot → $repair ${PASS[*]:-}"
