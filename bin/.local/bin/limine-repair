@@ -72,25 +72,48 @@ else
   run install -Dm644 /usr/share/limine/BOOTX64.EFI "$ESP_PATH/EFI/BOOT/BOOTX64.EFI"
 fi
 
-# 4. Recréer l'entrée de boot UEFI « Limine » si elle a disparu.
-if efibootmgr | grep -qi 'limine'; then
-  say "Entrée de boot UEFI « Limine » présente — rien à recréer"
-else
+# 4. Entrée de boot UEFI « Limine » : la (re)créer si besoin, puis la remettre EN TÊTE du
+#    BootOrder. C'est LE cas dual-boot : une mise à jour Windows repasse « Windows Boot Manager »
+#    en premier (voire efface l'entrée Limine), et la machine démarre sous Windows.
+esp_part="$(findmnt -no SOURCE "$ESP_PATH")"
+esp_base="$(basename "$esp_part")"
+esp_disk="/dev/$(lsblk -no pkname "$esp_part" | head -1)"
+esp_partnum="$(cat "/sys/class/block/$esp_base/partition" 2>/dev/null || true)"
+
+limine_nums() {
+  efibootmgr 2>/dev/null | grep -iE '^Boot[0-9A-Fa-f]{4}\*? .*limine' \
+    | sed -E 's/^Boot([0-9A-Fa-f]{4}).*/\1/' | tr 'a-f' 'A-F'
+}
+
+if [[ -z "$(limine_nums)" ]]; then
   say "Entrée de boot UEFI « Limine » absente — recréation"
-  part="$(findmnt -no SOURCE "$ESP_PATH")"
-  base="$(basename "$part")"
-  disk="/dev/$(lsblk -no pkname "$part" | head -1)"
-  partnum="$(cat "/sys/class/block/$base/partition" 2>/dev/null || true)"
-  # Choisir le loader réellement présent dans l'ESP.
   loader='\EFI\limine\limine_x64.efi'
   for cand in '\EFI\limine\limine_x64.efi' '\EFI\BOOT\BOOTX64.EFI'; do
     fs="$ESP_PATH/$(printf '%s' "$cand" | tr '\\' '/')"
     [[ -f "$fs" ]] && { loader="$cand"; break; }
   done
-  if [[ -b "$disk" && -n "$partnum" ]]; then
-    run efibootmgr --create --disk "$disk" --part "$partnum" --label "$LABEL" --loader "$loader" --unicode
+  if [[ -b "$esp_disk" && -n "$esp_partnum" ]]; then
+    run efibootmgr --create --disk "$esp_disk" --part "$esp_partnum" --label "$LABEL" --loader "$loader" --unicode
   else
-    warn "Disque/partition ESP indéterminés (disk=$disk part=$partnum) — entrée non créée"
+    warn "Disque/partition ESP indéterminés (disk=$esp_disk part=$esp_partnum) — entrée non créée"
+  fi
+else
+  say "Entrée(s) Limine présente(s) : $(limine_nums | tr '\n' ' ')"
+fi
+
+# Remettre Limine en tête du BootOrder, sans retirer les autres entrées (Windows reste bootable).
+nums="$(limine_nums)"
+if [[ -n "$nums" ]]; then
+  cur="$(efibootmgr 2>/dev/null | sed -n 's/^BootOrder: //p' | tr -d ' ')"
+  lim_csv="$(printf '%s' "$nums" | paste -sd, -)"
+  alt="$(printf '%s' "$nums" | paste -sd'|' -)"
+  rest="$(printf '%s' "$cur" | tr ',' '\n' | grep -viE "^(${alt})$" | paste -sd, -)"
+  new="$lim_csv${rest:+,$rest}"
+  if [[ -n "$cur" && "$cur" != "$new" ]]; then
+    say "BootOrder : Limine remis en tête ($cur -> $new)"
+    run efibootmgr -o "$new"
+  else
+    say "BootOrder déjà correct (Limine en tête) : ${cur:-?}"
   fi
 fi
 
