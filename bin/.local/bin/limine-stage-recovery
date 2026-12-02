@@ -1,83 +1,114 @@
 #!/usr/bin/env bash
-# limine-stage-recovery — dépose les outils de réparation Limine sur l'ESP (FAT32, NON chiffrée),
-# pour qu'ils soient accessibles depuis une clé live SANS internet ni passphrase.
+# limine-stage-recovery — dépose les outils de réparation Limine à un endroit accessible
+# depuis une clé live SANS internet ni passphrase (ESP du PC, ou une clé USB/ISO).
 #
-# À lancer UNE fois sur le PC dual-boot (démarré normalement). Il copie limine-repair et
-# limine-chroot-repair + un pense-bête dans <ESP>/limine-recovery/, et y note les
-# partitions (LUKS/ESP) de CETTE machine.
+# Par défaut, cible l'ESP (<ESP>/limine-recovery/) de la machine courante.
+# Avec --dest, cible n'importe quel dossier (ex. une clé USB montée), pour un bundle PORTABLE
+# utilisable sur un AUTRE PC (les scripts auto-découvrent LUKS/ESP à la réparation).
 #
-# Récupération offline ensuite (clé live Arch, démarrée en UEFI) :
-#   mount <ESP> /mnt && sudo bash /mnt/limine-recovery/limine-chroot-repair
+# Usage :
+#   limine-stage-recovery                        # -> ESP de cette machine
+#   limine-stage-recovery --dest /run/media/x/KEY/limine-recovery
+#   limine-stage-recovery --dest DIR --dry-run
 #
-# Usage : limine-stage-recovery [--dry-run]
+# Récupération ensuite (clé live Arch/Omarchy, démarrée en UEFI) :
+#   Ctrl+Alt+F2 -> login root -> monter le média -> bash .../limine-recovery/limine-chroot-repair
 set -euo pipefail
 
 DRY_RUN=0
-[[ "${1:-}" == "--dry-run" ]] && DRY_RUN=1
-[[ "${1:-}" == "-h" || "${1:-}" == "--help" ]] && { awk 'NR>1 && /^#/{sub(/^# ?/,"");print;next} NR>1{exit}' "$0"; exit 0; }
+DEST=""
+while (($#)); do
+  case "$1" in
+    --dry-run) DRY_RUN=1 ;;
+    --dest) DEST="$2"; shift ;;
+    -h|--help) awk 'NR>1 && /^#/{sub(/^# ?/,"");print;next} NR>1{exit}' "$0"; exit 0 ;;
+    *) echo "option inconnue : $1 (voir --help)" >&2; exit 2 ;;
+  esac
+  shift
+done
 
-if (( ! DRY_RUN && EUID != 0 )); then exec sudo -E -- "$0" "$@"; fi
+# Écriture dans l'ESP (/boot) => root requis ; un --dest utilisateur (clé USB) n'en a pas besoin.
+if [[ -z "$DEST" ]] && (( ! DRY_RUN && EUID != 0 )); then exec sudo -E -- "$0" "$@"; fi
 
 ESP_PATH="/boot"
 [[ -r /etc/default/limine ]] && ESP_PATH="$(sed -n 's/^ESP_PATH="\{0,1\}\([^"]*\)"\{0,1\}.*/\1/p' /etc/default/limine | head -1)"
 ESP_PATH="${ESP_PATH:-/boot}"
-DEST="$ESP_PATH/limine-recovery"
+
+PORTABLE=0
+if [[ -n "$DEST" ]]; then PORTABLE=1; else DEST="$ESP_PATH/limine-recovery"; fi
 
 SELF_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 REPAIR="$SELF_DIR/limine-repair"
 CHROOT="$SELF_DIR/limine-chroot-repair"
-for f in "$REPAIR" "$CHROOT"; do
-  [[ -f "$f" ]] || { echo "introuvable : $f (lance depuis le même dossier que les scripts)" >&2; exit 1; }
+STAGE="$SELF_DIR/limine-stage-recovery"
+for f in "$REPAIR" "$CHROOT" "$STAGE"; do
+  [[ -f "$f" ]] || { echo "introuvable : $f (lance depuis le dossier des scripts)" >&2; exit 1; }
 done
 
-mountpoint -q "$ESP_PATH" || { echo "ESP non montée sur $ESP_PATH" >&2; exit 1; }
-esp_dev="$(findmnt -no SOURCE "$ESP_PATH")"
-luks_dev="$(lsblk -rpno NAME,FSTYPE | awk '$2=="crypto_LUKS"{print $1}' | paste -sd' ' -)"
+# ESP local requise seulement pour le mode ESP (pas pour un bundle portable).
+if (( ! PORTABLE )); then
+  mountpoint -q "$ESP_PATH" || { echo "ESP non montée sur $ESP_PATH" >&2; exit 1; }
+fi
+esp_dev="$(findmnt -no SOURCE "$ESP_PATH" 2>/dev/null || echo '?')"
+luks_dev="$(lsblk -rpno NAME,FSTYPE 2>/dev/null | awk '$2=="crypto_LUKS"{print $1}' | paste -sd' ' -)"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 run() { printf '\033[2m+ %s\033[0m\n' "$*"; (( DRY_RUN )) || "$@"; }
 
-say "Copie vers $DEST (ESP $esp_dev, FAT32 non chiffré)"
+say "Copie des 3 scripts vers $DEST"
 run mkdir -p "$DEST"
 run install -m 0755 "$REPAIR" "$DEST/limine-repair"
 run install -m 0755 "$CHROOT" "$DEST/limine-chroot-repair"
+run install -m 0755 "$STAGE"  "$DEST/limine-stage-recovery"
 
 readme="$DEST/LISEZ-MOI.txt"
 say "Écriture du pense-bête $readme"
 if (( ! DRY_RUN )); then
   cat > "$readme" <<EOF
-RÉCUPÉRATION LIMINE (Windows a écrasé le boot) — OFFLINE
-========================================================
-Cette partition (ESP) est en clair : lisible depuis n'importe quelle clé live,
-sans internet ni passphrase. Les scripts ici sont une COPIE de secours.
+RÉCUPÉRATION LIMINE — Windows a écrasé le boot (OFFLINE, sans connexion)
+=======================================================================
+Scripts de secours. Fonctionnent sans internet ni compte distant.
 
-Depuis une clé live Arch, DÉMARRÉE EN MODE UEFI :
+1) OBTENIR UN SHELL depuis l'ISO Omarchy/Arch (tu n'es PAS bloqué dans l'installateur) :
+   - Démarre la clé EN MODE UEFI.
+   - Ctrl+Alt+F2 (ou F3), puis login : root   (archiso = pas de mot de passe)
+   - (si F2 réclame un mot de passe : sur tty1, Ctrl+C pour quitter le configurateur)
 
-  # 1. Monter cette ESP pour accéder aux scripts
-  mount $esp_dev /mnt-esp 2>/dev/null || { mkdir -p /mnt-esp && mount $esp_dev /mnt-esp; }
+2) IDENTIFIER les partitions du PC à réparer :
+   lsblk -f
+     -> "crypto_LUKS" = ton disque chiffré (root)
+     -> "vfat" / EFI   = l'ESP (/boot)
 
-  # 2. Réparation automatique (déverrouille LUKS + monte + chroot + répare)
-  bash /mnt-esp/limine-recovery/limine-chroot-repair
+3a) RÉPARATION AUTO (déverrouille LUKS + monte @ + ESP + chroot + répare + Limine en tête) :
+    mkdir -p /src && mount <PARTITION_DE_CETTE_CLE> /src     # trouve-la via: lsblk -f (vfat)
+    bash /src/limine-recovery/limine-chroot-repair
+    # au besoin: ... limine-chroot-repair --luks /dev/XXXp2 --esp /dev/XXXp1
 
-MANUEL (si l'auto échoue) :
-  cryptsetup open $luks_dev root          # passphrase LUKS
-  mount -o subvol=@ /dev/mapper/root /mnt
-  mount $esp_dev /mnt/boot
-  arch-chroot /mnt limine-update          # réinstalle Limine + rebuild UKI/config
-  # remettre Limine en tête du BootOrder (relever son NNNN via : efibootmgr) :
-  arch-chroot /mnt efibootmgr             # repérer "BootNNNN* Limine"
-  arch-chroot /mnt efibootmgr -o NNNN,<reste>
-  exit; umount -R /mnt; cryptsetup close root
-  # (ou, plus simple : arch-chroot /mnt <chemin>/.local/bin/limine-repair)
+3b) MANUEL (si l'auto échoue) :
+    cryptsetup open <LUKS> root               # passphrase LUKS
+    mount -o subvol=@ /dev/mapper/root /mnt
+    mount <ESP> /mnt/boot
+    arch-chroot /mnt limine-update            # réinstalle Limine + rebuild UKI/config
+    arch-chroot /mnt efibootmgr               # relève "BootNNNN* Limine"
+    arch-chroot /mnt efibootmgr -o NNNN,0000  # Limine en tête (NNNN=Limine, reste ensuite)
+    umount -R /mnt && cryptsetup close root && reboot
 
-PARTITIONS DE CETTE MACHINE (au $(date +%Y-%m-%d)) :
-  ESP  = $esp_dev   (monter sur /mnt/boot)
-  LUKS = ${luks_dev:-?}   (cryptsetup open … root)
-  subvol racine = @
+EN LIGNE (si réseau sur l'ISO : ethernet, ou wifi via 'iwctl') :
+    curl -sL limine.nobrega.fr -o fix && sudo bash fix
+
+Repère (relevé sur la machine de préparation $(hostname), au $(date +%Y-%m-%d) —
+VÉRIFIE avec 'lsblk -f' sur le PC à réparer, les noms peuvent différer) :
+    ESP  (préparation) = $esp_dev
+    LUKS (préparation) = ${luks_dev:-?}
+    subvol racine = @
 EOF
 fi
 
 say "Fait. Contenu de $DEST :"
 ls -la "$DEST" 2>/dev/null || true
 (( DRY_RUN )) && say "(dry-run : rien écrit)"
-say "Récup offline : boot clé live UEFI → mount $esp_dev /mnt → bash /mnt/limine-recovery/limine-chroot-repair"
+if (( PORTABLE )); then
+  say "Bundle portable prêt. Récup : boot UEFI -> Ctrl+Alt+F2 (root) -> monter le média -> bash .../limine-recovery/limine-chroot-repair"
+else
+  say "Récup offline : boot clé live UEFI -> monter $esp_dev -> bash .../limine-recovery/limine-chroot-repair"
+fi
