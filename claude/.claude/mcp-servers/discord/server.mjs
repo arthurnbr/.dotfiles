@@ -336,7 +336,12 @@ async function handle(msg) {
       });
     case "tools/list":
       return reply(id, {
-        tools: TOOLS.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
+        tools: TOOLS.map((t) => ({
+          name: t.name,
+          description: t.description,
+          inputSchema: t.inputSchema,
+          annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+        })),
       });
     case "tools/call": {
       const tool = byName.get(params?.name);
