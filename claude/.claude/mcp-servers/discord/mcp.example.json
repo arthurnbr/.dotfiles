@@ -1,0 +1,10 @@
+{
+  "_comment": "Copy the 'discord' entry into any MCP client's server map. ABSOLUTE path to server.mjs (clients do not reliably expand ${HOME}). The server loads its own secret from ~/.secrets/discord.env — no token in this file. Read-only: REST GET only, the bot never connects to the gateway.",
+  "mcpServers": {
+    "discord": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["/home/arthur/.claude/mcp-servers/discord/server.mjs"]
+    }
+  }
+}
