@@ -323,6 +323,13 @@ def run(dry):
         if dry:
             continue
         if writes:
+            # Les écritures visent des numéros de ligne : si quelqu'un a inséré, supprimé ou trié des
+            # lignes depuis la lecture, on n'écrit rien et on ne sauve pas l'état ; le prochain
+            # passage repart de l'ancien état et refait la fusion proprement.
+            now = g.call("GET", f"/{sheet_id}/values/Todo!A2:A300").get("values", [])
+            now_titles = {i + 2: (r[0].strip() if r else "") for i, r in enumerate(now)}
+            if any(now_titles.get(n, "") != r[0].strip() for n, r in rows):
+                raise SystemExit(f"Todo {project} modifié pendant la synchro : rien écrit, nouvel essai au prochain passage.")
             g.call("POST", f"/{sheet_id}/values:batchUpdate", {"valueInputOption": "USER_ENTERED",
                    "data": [{"range": f"Todo!{a1}", "values": [[val]]} for a1, val in writes]})
         if appended:
