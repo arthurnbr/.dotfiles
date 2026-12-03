@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Publie l'état des Todo du Drive « Le Stud » dans le salon Discord #📋・todo.
+
+Un seul message dans le salon : chaque passage publie le message du jour puis supprime les
+anciens messages du bot. Tâches non faites des 3 Todo Sheets, triées (en cours, bloqué, à faire ;
+priorité haute d'abord ; échéance la plus proche d'abord), avec les liens vers les Sheets.
+
+Usage : lestud-discord-todo [--dry-run] | install (timer systemd utilisateur, chaque jour à 8h)
+Secrets : ~/.secrets/google/gws.json, ~/.secrets/discord.env (DISCORD_BOT_TOKEN, bot 2bot).
+"""
+import json
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import date, datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+PROJECTS = [  # (nom, id du Sheet Todo, couleur de l'embed)
+    ("Général", "1TxNVgegXsLFXlmfXziCgp-JjUP45evayKYSlidgQmuY", 0x5865F2),
+    ("Fidélité", "1zFjfgGzmM_DCEw8HNOCb9FoTXciiIkH7UVln8C-gNm8", 0xF1C40F),
+    ("CBDope", "1aLShI1QNbBDmNdzKdJho15iwzZfcjI7KGXlXVMx4Wt4", 0x2ECC71),
+]
+ALL_TASKS_URL = "https://docs.google.com/spreadsheets/d/1TxNVgegXsLFXlmfXziCgp-JjUP45evayKYSlidgQmuY/edit#gid=878687895"
+CHANNEL = "1578112660640108757"  # #📋・todo du serveur « le stud », lecture seule pour @everyone
+TZ = ZoneInfo("Europe/Paris")
+HOME = Path.home()
+SHEETS = "https://sheets.googleapis.com/v4/spreadsheets"
+DISCORD = "https://discord.com/api/v10"
+STATUS_ORDER = {"En cours": 0, "Bloqué": 1}  # le reste (« À faire », vide…) après
+STATUS_ICON = {"En cours": "🔄", "Bloqué": "⛔"}
+PRIO_ORDER = {"Haute": 0, "Normale": 1, "Basse": 2}
+TITLE_MAX = 110
+EMBED_MAX = 4096  # limites Discord : description d'un embed, total des embeds d'un message
+TOTAL_MAX = 5900
+DAYS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
+MONTHS = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre",
+          "octobre", "novembre", "décembre"]
+
+# L'IPv6 sortant de certains serveurs maison est cassé vers Google : on force l'IPv4.
+_gai = socket.getaddrinfo
+socket.getaddrinfo = lambda host, port, family=0, *a, **k: _gai(host, port, socket.AF_INET, *a, **k)
+
+
+def http(method, url, headers, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    hdrs = {**headers, **({"Content-Type": "application/json"} if data is not None else {})}
+    for attempt in range(4):
+        req = urllib.request.Request(url, data=data, method=method, headers=hdrs)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                payload = r.read()
+                return json.loads(payload) if payload else {}
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 500, 502, 503, 504) and attempt < 3:
+                time.sleep(float(e.headers.get("Retry-After") or 2 ** attempt))
+                continue
+            raise RuntimeError(f"{method} {url.split('?')[0]} → {e.code} {e.read()[:300]!r}") from None
+
+
+def google_headers():
+    cred = json.loads((HOME / ".secrets/google/gws.json").read_text())
+    form = urllib.parse.urlencode({k: cred[k] for k in ("client_id", "client_secret", "refresh_token")} | {"grant_type": "refresh_token"}).encode()
+    with urllib.request.urlopen("https://oauth2.googleapis.com/token", form, timeout=30) as r:
+        return {"Authorization": "Bearer " + json.load(r)["access_token"]}
+
+
+def discord_headers():
+    env = dict(line.split("=", 1) for line in (HOME / ".secrets/discord.env").read_text().splitlines() if "=" in line and not line.startswith("#"))
+    # Sans User-Agent « DiscordBot », Cloudflare refuse la requête.
+    return {"Authorization": "Bot " + env["DISCORD_BOT_TOKEN"].strip().strip('"'),
+            "User-Agent": "DiscordBot (https://github.com/le-stud, 1)"}
+
+
+def parse_date(s):
+    try:
+        return datetime.strptime(s.strip(), "%d/%m/%Y").date()
+    except ValueError:
+        return None
+
+
+def line(row, today):
+    title, qui, statut, prio, due = row[0].strip(), row[1].strip(), row[2].strip(), row[3].strip(), parse_date(row[4])
+    if len(title) > TITLE_MAX:
+        title = title[: TITLE_MAX - 1].rstrip() + "…"
+    title = title.replace("*", "\\*").replace("_", "\\_")
+    parts = [f"**{title}**" if prio == "Haute" else title, qui or "*à prendre*"]
+    if due:
+        parts.append(("⚠️ " if due < today else "📅 ") + due.strftime("%d/%m"))
+    return f"{STATUS_ICON.get(statut, '▫️')} " + " · ".join(parts)
+
+
+def sort_key(row):
+    due = parse_date(row[4])
+    return (STATUS_ORDER.get(row[2].strip(), 2), PRIO_ORDER.get(row[3].strip(), 1), due is None, due or date.min)
+
+
+def fit(embeds, lines):
+    """Respecte les limites Discord en retirant des tâches en fin de la liste la plus longue."""
+    hidden = [0] * len(embeds)
+
+    def desc(i):
+        tail = f"\n… et {hidden[i]} autre(s) dans le Sheet" if hidden[i] else ""
+        return ("\n".join(lines[i]) or "Rien à faire 🎉") + tail
+
+    def size(i):
+        return len(embeds[i]["title"]) + len(desc(i)) + len(embeds[i].get("footer", {}).get("text", ""))
+
+    while True:
+        too_big = [i for i in range(len(embeds)) if len(desc(i)) > EMBED_MAX]
+        if not too_big and sum(map(size, range(len(embeds)))) <= TOTAL_MAX:
+            break
+        i = too_big[0] if too_big else max(range(len(embeds)), key=lambda j: len(lines[j]))
+        lines[i].pop()
+        hidden[i] += 1
+    for i, e in enumerate(embeds):
+        e["description"] = desc(i)
+
+
+def build(today):
+    g = google_headers()
+    embeds, lines, total = [], [], 0
+    for name, sheet_id, color in PROJECTS:
+        values = http("GET", f"{SHEETS}/{sheet_id}/values/Todo!A2:E300", g).get("values", [])
+        rows = [(r + [""] * 5)[:5] for r in values if r and r[0].strip()]
+        todo = sorted((r for r in rows if r[2].strip() != "Fait"), key=sort_key)
+        done = len(rows) - len(todo)
+        total += len(todo)
+        embeds.append({"title": f"{name} — {len(todo)} à faire · {done} faite(s)",
+                       "url": f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit", "color": color})
+        lines.append([line(r, today) for r in todo])
+    embeds[-1]["footer"] = {"text": "gras = priorité haute · 🔄 en cours · ⛔ bloqué · ⚠️ en retard\n"
+                                    "Mis à jour chaque matin à 8h. Pour modifier : les Todo Sheets du Drive."}
+    fit(embeds, lines)
+    links = " · ".join(f"[{name}](<https://docs.google.com/spreadsheets/d/{sid}/edit>)" for name, sid, _ in PROJECTS)
+    content = (f"📋 **Todo Le Stud — {DAYS[today.weekday()]} {today.day} {MONTHS[today.month - 1]}** · {total} tâche(s) ouverte(s)\n"
+               f"Sheets : {links} · [Toutes les tâches](<{ALL_TASKS_URL}>)")
+    return {"content": content, "embeds": embeds, "allowed_mentions": {"parse": []}}
+
+
+def run(dry):
+    today = datetime.now(TZ).date()
+    msg = build(today)
+    if dry:
+        print(json.dumps(msg, ensure_ascii=False, indent=1))
+        return
+    d = discord_headers()
+    me = http("GET", f"{DISCORD}/users/@me", d)["id"]
+    old = [m["id"] for m in http("GET", f"{DISCORD}/channels/{CHANNEL}/messages?limit=50", d) if m["author"]["id"] == me]
+    new = http("POST", f"{DISCORD}/channels/{CHANNEL}/messages", d, msg)["id"]
+    for mid in old:  # supprimés après publication : le salon n'est jamais vide
+        http("DELETE", f"{DISCORD}/channels/{CHANNEL}/messages/{mid}", d)
+    print(f"{datetime.now(TZ):%Y-%m-%d %H:%M} publié {new}, {len(old)} ancien(s) supprimé(s)")
+
+
+UNIT = """[Unit]
+Description=Le Stud : publie les Todo du Drive dans Discord #todo
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/lestud-discord-todo
+"""
+TIMER = """[Unit]
+Description=Le Stud : Todo dans Discord chaque matin à 8h
+
+[Timer]
+OnCalendar=*-*-* 08:00:00 Europe/Paris
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
+
+
+def install():
+    d = HOME / ".config/systemd/user"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "lestud-discord-todo.service").write_text(UNIT)
+    (d / "lestud-discord-todo.timer").write_text(TIMER)
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "--user", "enable", "--now", "lestud-discord-todo.timer"], check=True)
+    print("Timer installé : systemctl --user list-timers lestud-discord-todo.timer ; journal : journalctl --user -u lestud-discord-todo")
+
+
+def main():
+    if sys.argv[1:] == ["install"]:
+        return install()
+    run("--dry-run" in sys.argv[1:])
+
+
+if __name__ == "__main__":
+    main()
