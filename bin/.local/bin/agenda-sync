@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Pousse les rendez-vous Eduvia (GDP) et les tâches Vikunja dans le Google Agenda d'Arthur.
+
+- GDP Eduvia : flux ICS personnel du planner (token lu par l'API avec ~/.secrets/eduplanner.env)
+  → agenda « Eduvia ». Créneau annulé ou retiré du flux → événement à venir supprimé ;
+  les événements passés restent (historique).
+- Vikunja : tâches non faites avec une échéance (ou début + fin), hors projets archivés et hors
+  tâches assignées seulement à d'autres (bots 2fleet) → agenda « Tâches (Vikunja) », en journée
+  entière, sans bloquer la dispo. Une tâche en retard s'affiche aujourd'hui. Tâche faite ou
+  supprimée → événement supprimé.
+- Seuls les événements créés par ce script sont touchés (propriété privée `agenda-sync`) :
+  le reste des agendas n'est jamais modifié. Un événement inchangé n'est pas réécrit.
+
+Usage : agenda-sync [--dry-run] | install (timer systemd utilisateur, toutes les 15 min)
+Secrets : ~/.secrets/google/gws.json, ~/.secrets/vikunja.env, ~/.secrets/eduplanner.env.
+État : ~/.local/state/agenda-sync/ (ids des agendas).
+"""
+import fcntl
+import hashlib
+import json
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+TZ = ZoneInfo("Europe/Paris")
+EDUVIA_CAL = "Eduvia"
+TASKS_CAL = "Tâches (Vikunja)"
+ME = 1  # user id Vikunja d'Arthur (anobrega)
+HOME = Path.home()
+STATE_DIR = HOME / ".local/state/agenda-sync"
+STATE = STATE_DIR / "state.json"
+GCAL = "https://www.googleapis.com/calendar/v3"
+MARK = "agenda-sync"  # clé de propriété privée : source (gdp | vikunja)
+
+# L'IPv6 sortant de certains serveurs maison est cassé vers Google : on force l'IPv4.
+_gai = socket.getaddrinfo
+socket.getaddrinfo = lambda host, port, family=0, *a, **k: _gai(host, port, socket.AF_INET, *a, **k)
+
+
+def http(method, url, headers, body=None, raw=False):
+    data = None if body is None else json.dumps(body).encode()
+    hdrs = {**headers, **({"Content-Type": "application/json"} if data is not None else {})}
+    for attempt in range(4):
+        req = urllib.request.Request(url, data=data, method=method, headers=hdrs)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                payload = r.read()
+                return payload if raw else (json.loads(payload) if payload else {})
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 500, 502, 503, 504) and attempt < 3:
+                time.sleep(2 ** attempt)
+                continue
+            raise RuntimeError(f"{method} {url.split('?')[0]} → {e.code} {e.read()[:300]!r}") from None
+
+
+def env_file(name):
+    lines = (HOME / ".secrets" / name).read_text().splitlines()
+    return {k: v.strip().strip('"') for k, v in (l.split("=", 1) for l in lines if "=" in l and not l.startswith("#"))}
+
+
+class Google:
+    def __init__(self):
+        self.cred = json.loads((HOME / ".secrets/google/gws.json").read_text())
+        self.token, self.exp = None, 0.0
+
+    def call(self, method, path, body=None, **query):
+        if time.time() > self.exp:
+            form = urllib.parse.urlencode({k: self.cred[k] for k in ("client_id", "client_secret", "refresh_token")} | {"grant_type": "refresh_token"}).encode()
+            with urllib.request.urlopen("https://oauth2.googleapis.com/token", form, timeout=30) as r:
+                tok = json.load(r)
+            self.token, self.exp = tok["access_token"], time.time() + tok["expires_in"] - 120
+        url = GCAL + path + ("?" + urllib.parse.urlencode(query) if query else "")
+        return http(method, url, {"Authorization": f"Bearer {self.token}"}, body)
+
+
+# ---- sources → {clé: corps d'événement Google} ----
+
+def ics_unfold(text):
+    return re.sub(r"\r?\n[ \t]", "", text).splitlines()
+
+
+def ics_text(v):
+    return re.sub(r"\\([nN,;\\])", lambda m: "\n" if m.group(1) in "nN" else m.group(1), v)
+
+
+def ics_time(params, value):
+    if "VALUE=DATE" in params:
+        return {"date": datetime.strptime(value, "%Y%m%d").strftime("%Y-%m-%d")}
+    if value.endswith("Z"):
+        return {"dateTime": datetime.strptime(value, "%Y%m%dT%H%M%SZ").strftime("%Y-%m-%dT%H:%M:%SZ")}
+    tz = next((p[5:] for p in params if p.startswith("TZID=")), "Europe/Paris")
+    return {"dateTime": datetime.strptime(value, "%Y%m%dT%H%M%S").strftime("%Y-%m-%dT%H:%M:%S"), "timeZone": tz}
+
+
+def gdp_events():
+    env = env_file("eduplanner.env")
+    base = env["EDUVIA_BASE_URL"].rstrip("/")
+    token = http("GET", base + "/api/ics/token", {"Authorization": "Bearer " + env["EDUVIA_AGENT_TOKEN"]})["token"]
+    feed = http("GET", f"{base}/api/ics/{token}.ics", {}, raw=True).decode()
+    out, ev = {}, None
+    for line in ics_unfold(feed):
+        if line == "BEGIN:VEVENT":
+            ev = {}
+        elif line == "END:VEVENT":
+            if ev.get("STATUS", ("", ""))[1] != "CANCELLED" and "UID" in ev and "DTSTART" in ev:
+                body = {
+                    "summary": ics_text(ev.get("SUMMARY", ("", "Créneau GDP"))[1]),
+                    "description": ics_text(ev.get("DESCRIPTION", ("", ""))[1]),
+                    "location": ics_text(ev.get("LOCATION", ("", ""))[1]),
+                    "start": ics_time(*ev["DTSTART"]),
+                    "end": ics_time(*ev.get("DTEND", ev["DTSTART"])),
+                }
+                out[ev["UID"][1]] = body
+            ev = None
+        elif ev is not None and ":" in line:
+            head, value = line.split(":", 1)
+            name, *params = head.split(";")
+            ev[name] = (params, value)
+    return out
+
+
+def vikunja_events(today):
+    env = env_file("vikunja.env")
+    base = env["VIKUNJA_URL"].rstrip("/").removesuffix("/api/v1")
+    hdr = {"Authorization": "Bearer " + env["VIKUNJA_TOKEN"]}
+    projects = {p["id"]: p["title"] for p in http("GET", base + "/api/v1/projects?per_page=250", hdr) if not p["is_archived"] and p["id"] > 0}
+    tasks, page = [], 1
+    flt = urllib.parse.quote("done = false")
+    while True:
+        batch = http("GET", f"{base}/api/v1/tasks?filter={flt}&per_page=250&page={page}", hdr)
+        tasks += batch
+        if len(batch) < 250:
+            break
+        page += 1
+
+    def local_day(ts):
+        if not ts or ts.startswith("0001"):
+            return None
+        return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(TZ).date()
+
+    out = {}
+    for t in tasks:
+        assignees = {a["id"] for a in t.get("assignees") or []}
+        if t["project_id"] not in projects or (assignees and ME not in assignees):
+            continue
+        due, start, end = local_day(t["due_date"]), local_day(t["start_date"]), local_day(t["end_date"])
+        if start and end and end >= start:
+            first, last = start, end
+        elif due:
+            first = last = due
+        else:
+            continue
+        title = f"[{projects[t['project_id']]}] {t['title'].strip()}"
+        if last < today:
+            title = f"En retard ({last:%d/%m}) · {title}"
+            first = last = today
+        lines = [f"{base}/tasks/{t['id']}"]
+        if t.get("priority"):
+            lines.insert(0, "Priorité : " + {1: "basse", 2: "normale", 3: "haute", 4: "urgente", 5: "À FAIRE MAINTENANT"}.get(t["priority"], str(t["priority"])))
+        out[str(t["id"])] = {
+            "summary": title,
+            "description": "\n".join(lines),
+            "start": {"date": first.isoformat()},
+            "end": {"date": (last + timedelta(days=1)).isoformat()},
+            "transparency": "transparent",
+        }
+    return out
+
+
+# ---- agendas ----
+
+def calendars(g, state, dry):
+    listed = {c["id"]: c["summary"] for c in g.call("GET", "/users/me/calendarList", maxResults=250)["items"]}
+    ids = {}
+    for key, name in (("gdp", EDUVIA_CAL), ("vikunja", TASKS_CAL)):
+        cid = state.get(key)
+        if cid not in listed:
+            cid = next((i for i, s in listed.items() if s == name), None)
+        if cid is None:
+            if dry:
+                print(f"(dry-run) agenda « {name} » à créer")
+                continue
+            cid = g.call("POST", "/calendars", {"summary": name, "timeZone": "Europe/Paris"})["id"]
+            print(f"Agenda « {name} » créé")
+        ids[key] = cid
+    return ids
+
+
+def digest(body):
+    return hashlib.sha1(json.dumps(body, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
+
+
+def event_start(ev):
+    s = ev["start"]
+    return datetime.fromisoformat(s["dateTime"].replace("Z", "+00:00")) if "dateTime" in s else datetime.fromisoformat(s["date"]).replace(tzinfo=TZ)
+
+
+def sync(g, cal, source, wanted, keep_past, dry):
+    path = f"/calendars/{urllib.parse.quote(cal)}/events"
+    existing, token = {}, None
+    while True:
+        q = {"privateExtendedProperty": f"{MARK}={source}", "maxResults": 2500, "showDeleted": "false"}
+        if token:
+            q["pageToken"] = token
+        res = g.call("GET", path, **q)
+        for ev in res.get("items", []):
+            key = ev.get("extendedProperties", {}).get("private", {}).get("key")
+            if key in existing or key is None:  # doublon (synchro interrompue) : on le retire
+                existing.setdefault(None, []).append(ev)
+            else:
+                existing[key] = ev
+        token = res.get("nextPageToken")
+        if not token:
+            break
+
+    now = datetime.now(timezone.utc)
+    log = []
+    for key, body in wanted.items():
+        h = digest(body)
+        full = {**body, "extendedProperties": {"private": {MARK: source, "key": key, "h": h}}}
+        ev = existing.pop(key, None)
+        if ev is None:
+            log.append(f"+ {body['summary']}")
+            if not dry:
+                g.call("POST", path, full)
+        elif ev["extendedProperties"]["private"].get("h") != h:
+            log.append(f"~ {body['summary']}")
+            if not dry:
+                g.call("PUT", f"{path}/{ev['id']}", full)
+    stale = existing.pop(None, []) + list(existing.values())
+    for ev in stale:
+        if keep_past and event_start(ev) < now:
+            continue
+        log.append(f"- {ev.get('summary', '')}")
+        if not dry:
+            g.call("DELETE", f"{path}/{ev['id']}")
+    return log
+
+
+def run(dry):
+    state = json.loads(STATE.read_text()) if STATE.exists() else {}
+    g = Google()
+    cals = calendars(g, state, dry)
+    today = datetime.now(TZ).date()
+    jobs = [("gdp", gdp_events, True), ("vikunja", lambda: vikunja_events(today), False)]
+    stamp = datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
+    failed = False
+    for source, fetch, keep_past in jobs:
+        try:
+            wanted = fetch()
+            log = sync(g, cals[source], source, wanted, keep_past, dry) if source in cals else []
+        except Exception as e:  # une source en panne ne bloque pas l'autre
+            print(f"{stamp} {source} : échec : {e}", file=sys.stderr)
+            failed = True
+            continue
+        print(f"{stamp} {'(dry-run) ' if dry else ''}{source} : {len(wanted)} événement(s), {len(log)} changement(s)")
+        for line in log:
+            print("  " + line)
+    if not dry:
+        tmp = STATE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cals, indent=1))
+        tmp.replace(STATE)
+    if failed:
+        sys.exit(1)
+
+
+UNIT = """[Unit]
+Description=Agenda Google : rendez-vous GDP Eduvia et tâches Vikunja
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/agenda-sync
+Nice=10
+"""
+TIMER = """[Unit]
+Description=Agenda Google : synchro GDP + Vikunja toutes les 15 minutes
+
+[Timer]
+OnBootSec=4min
+OnUnitActiveSec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
+
+
+def install():
+    d = HOME / ".config/systemd/user"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "agenda-sync.service").write_text(UNIT)
+    (d / "agenda-sync.timer").write_text(TIMER)
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "--user", "enable", "--now", "agenda-sync.timer"], check=True)
+    print("Timer installé : systemctl --user list-timers agenda-sync.timer ; journal : journalctl --user -u agenda-sync")
+
+
+def main():
+    if sys.argv[1:] == ["install"]:
+        return install()
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(STATE_DIR / "lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Une synchro tourne déjà.")
+            return
+        run("--dry-run" in sys.argv[1:])
+
+
+if __name__ == "__main__":
+    main()
