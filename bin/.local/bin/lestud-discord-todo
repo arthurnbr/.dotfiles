@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Publie l'état des Todo du Drive « Le Stud » dans le salon Discord #📋・todo.
 
-Un seul message dans le salon : chaque passage publie le message du jour puis supprime les
-anciens messages du bot. Tâches non faites des 3 Todo Sheets, triées (en cours, bloqué, à faire ;
-priorité haute d'abord ; échéance la plus proche d'abord), avec les liens vers les Sheets.
+Le salon ne montre que l'état du jour : chaque passage publie le nouveau message puis supprime
+les anciens messages du bot. Mise en page en composants Discord (V2) : un bloc par projet, tâches
+regroupées par personne, une tâche = une ligne + une petite ligne (statut, échéance, priorité),
+bouton vers chaque Sheet. Si le tout dépasse les limites d'un message (4000 caractères,
+40 composants), les projets sont répartis sur plusieurs messages.
 
 Usage : lestud-discord-todo [--dry-run] | install (timer systemd utilisateur, chaque jour à 8h)
 Secrets : ~/.secrets/google/gws.json, ~/.secrets/discord.env (DISCORD_BOT_TOKEN, bot 2bot).
@@ -20,10 +22,10 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-PROJECTS = [  # (nom, id du Sheet Todo, couleur de l'embed)
-    ("Général", "1TxNVgegXsLFXlmfXziCgp-JjUP45evayKYSlidgQmuY", 0x5865F2),
-    ("Fidélité", "1zFjfgGzmM_DCEw8HNOCb9FoTXciiIkH7UVln8C-gNm8", 0xF1C40F),
-    ("CBDope", "1aLShI1QNbBDmNdzKdJho15iwzZfcjI7KGXlXVMx4Wt4", 0x2ECC71),
+PROJECTS = [  # (nom, emoji, id du Sheet Todo, couleur du bloc)
+    ("Général", "🏠", "1TxNVgegXsLFXlmfXziCgp-JjUP45evayKYSlidgQmuY", 0x5865F2),
+    ("Fidélité", "🎯", "1zFjfgGzmM_DCEw8HNOCb9FoTXciiIkH7UVln8C-gNm8", 0xF1C40F),
+    ("CBDope", "🌿", "1aLShI1QNbBDmNdzKdJho15iwzZfcjI7KGXlXVMx4Wt4", 0x2ECC71),
 ]
 ALL_TASKS_URL = "https://docs.google.com/spreadsheets/d/1TxNVgegXsLFXlmfXziCgp-JjUP45evayKYSlidgQmuY/edit#gid=878687895"
 CHANNEL = "1578112660640108757"  # #📋・todo du serveur « le stud », lecture seule pour @everyone
@@ -32,11 +34,13 @@ HOME = Path.home()
 SHEETS = "https://sheets.googleapis.com/v4/spreadsheets"
 DISCORD = "https://discord.com/api/v10"
 STATUS_ORDER = {"En cours": 0, "Bloqué": 1}  # le reste (« À faire », vide…) après
-STATUS_ICON = {"En cours": "🔄", "Bloqué": "⛔"}
+STATUS_LABEL = {"En cours": "🔄 en cours", "Bloqué": "⛔ bloqué"}
 PRIO_ORDER = {"Haute": 0, "Normale": 1, "Basse": 2}
-TITLE_MAX = 110
-EMBED_MAX = 4096  # limites Discord : description d'un embed, total des embeds d'un message
-TOTAL_MAX = 5900
+TITLE_MAX = 150
+# Limites Discord d'un message en composants V2 (texte cumulé, composants imbriqués compris).
+TEXT_MAX = 3900
+COMPONENTS_MAX = 40
+IS_COMPONENTS_V2 = 1 << 15
 DAYS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
 MONTHS = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre",
           "octobre", "novembre", "décembre"]
@@ -59,7 +63,7 @@ def http(method, url, headers, body=None):
             if e.code in (429, 500, 502, 503, 504) and attempt < 3:
                 time.sleep(float(e.headers.get("Retry-After") or 2 ** attempt))
                 continue
-            raise RuntimeError(f"{method} {url.split('?')[0]} → {e.code} {e.read()[:300]!r}") from None
+            raise RuntimeError(f"{method} {url.split('?')[0]} → {e.code} {e.read()[:500]!r}") from None
 
 
 def google_headers():
@@ -76,6 +80,34 @@ def discord_headers():
             "User-Agent": "DiscordBot (https://github.com/le-stud, 1)"}
 
 
+# ---- composants Discord V2 ----
+
+def text(s):
+    return {"type": 10, "content": s}
+
+
+def separator(divider=True, large=False):
+    return {"type": 14, "divider": divider, "spacing": 2 if large else 1}
+
+
+def link_section(s, label, url):
+    return {"type": 9, "components": [text(s)], "accessory": {"type": 2, "style": 5, "label": label, "url": url}}
+
+
+def count(components):
+    """(composants, caractères) d'une liste de composants, enfants et accessoires compris."""
+    n = chars = 0
+    for c in components:
+        n += 1
+        chars += len(c.get("content", "")) + len(c.get("label", ""))
+        sub = c.get("components", []) + ([c["accessory"]] if "accessory" in c else [])
+        dn, dc = count(sub)
+        n, chars = n + dn, chars + dc
+    return n, chars
+
+
+# ---- mise en forme ----
+
 def parse_date(s):
     try:
         return datetime.strptime(s.strip(), "%d/%m/%Y").date()
@@ -83,15 +115,25 @@ def parse_date(s):
         return None
 
 
-def line(row, today):
-    title, qui, statut, prio, due = row[0].strip(), row[1].strip(), row[2].strip(), row[3].strip(), parse_date(row[4])
+def when(due, today):
+    if due < today:
+        return f"⚠️ en retard (prévu le {due:%d/%m})"
+    if due == today:
+        return "📅 aujourd'hui"
+    label = f"{DAYS[due.weekday()][:3]}. {due.day} {MONTHS[due.month - 1]}"
+    return "📅 demain" if (due - today).days == 1 else f"📅 {label}"
+
+
+def task_block(row, today):
+    title, statut, prio, due = row[0].strip(), row[2].strip(), row[3].strip(), parse_date(row[4])
     if len(title) > TITLE_MAX:
         title = title[: TITLE_MAX - 1].rstrip() + "…"
     title = title.replace("*", "\\*").replace("_", "\\_")
-    parts = [f"**{title}**" if prio == "Haute" else title, qui or "*à prendre*"]
-    if due:
-        parts.append(("⚠️ " if due < today else "📅 ") + due.strftime("%d/%m"))
-    return f"{STATUS_ICON.get(statut, '▫️')} " + " · ".join(parts)
+    meta = [STATUS_LABEL[statut]] if statut in STATUS_LABEL else []
+    meta.append(when(due, today) if due else "sans date")  # toujours une petite ligne : rythme régulier
+    if prio == "Haute":
+        meta.append("🔥 prioritaire")
+    return f"▸ {title}\n-# {' · '.join(meta)}"
 
 
 def sort_key(row):
@@ -99,62 +141,87 @@ def sort_key(row):
     return (STATUS_ORDER.get(row[2].strip(), 2), PRIO_ORDER.get(row[3].strip(), 1), due is None, due or date.min)
 
 
-def fit(embeds, lines):
-    """Respecte les limites Discord en retirant des tâches en fin de la liste la plus longue."""
-    hidden = [0] * len(embeds)
+def group_key(qui):
+    return (qui == "", qui == "Tous", qui)  # personnes nommées, puis Tous, puis « à prendre »
 
-    def desc(i):
-        tail = f"\n… et {hidden[i]} autre(s) dans le Sheet" if hidden[i] else ""
-        return ("\n".join(lines[i]) or "Rien à faire 🎉") + tail
 
-    def size(i):
-        return len(embeds[i]["title"]) + len(desc(i)) + len(embeds[i].get("footer", {}).get("text", ""))
+def group_title(qui):
+    return {"": "❓ À prendre", "Tous": "👥 Tous"}.get(qui, f"👤 {qui}")
 
+
+def project_container(name, emoji, sheet_id, color, rows, today, budget):
+    todo = [r for r in rows if r[2].strip() != "Fait"]
+    done = len(rows) - len(todo)
+    head = link_section(f"## {emoji} {name}\n-# {len(todo)} à faire · {done} faite(s)", "Ouvrir le Sheet",
+                        f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit")
+    groups = {}
+    for r in sorted(todo, key=sort_key):
+        groups.setdefault(r[1].strip(), []).append(r)
+    blocks = [(qui, [task_block(r, today) for r in rs]) for qui, rs in sorted(groups.items(), key=lambda kv: group_key(kv[0]))]
+
+    def render(hidden):
+        comps = [head]
+        for qui, tasks in blocks:
+            if tasks:
+                comps += [separator(), text(f"**{group_title(qui)}**\n" + "\n".join(tasks))]
+        if not todo:
+            comps += [separator(), text("Rien à faire 🎉")]
+        if hidden:
+            comps.append(text(f"-# … et {hidden} autre(s) tâche(s) dans le Sheet"))
+        return {"type": 17, "accent_color": color, "components": comps}
+
+    # Un projet trop long pour un message entier perd ses dernières tâches (les moins urgentes).
+    hidden = 0
     while True:
-        too_big = [i for i in range(len(embeds)) if len(desc(i)) > EMBED_MAX]
-        if not too_big and sum(map(size, range(len(embeds)))) <= TOTAL_MAX:
-            break
-        i = too_big[0] if too_big else max(range(len(embeds)), key=lambda j: len(lines[j]))
-        lines[i].pop()
-        hidden[i] += 1
-    for i, e in enumerate(embeds):
-        e["description"] = desc(i)
+        c = render(hidden)
+        n, chars = count([c])
+        if n <= budget[0] and chars <= budget[1]:
+            return c
+        last = max((b for b in blocks if b[1]), key=lambda b: len(b[1]))
+        last[1].pop()
+        hidden += 1
 
 
 def build(today):
     g = google_headers()
-    embeds, lines, total = [], [], 0
-    for name, sheet_id, color in PROJECTS:
+    total = 0
+    containers = []
+    header_budget = count([link_section("x" * 200, "Toutes les tâches", ALL_TASKS_URL)])
+    budget = (COMPONENTS_MAX - header_budget[0], TEXT_MAX - header_budget[1])
+    for name, emoji, sheet_id, color in PROJECTS:
         values = http("GET", f"{SHEETS}/{sheet_id}/values/Todo!A2:E300", g).get("values", [])
         rows = [(r + [""] * 5)[:5] for r in values if r and r[0].strip()]
-        todo = sorted((r for r in rows if r[2].strip() != "Fait"), key=sort_key)
-        done = len(rows) - len(todo)
-        total += len(todo)
-        embeds.append({"title": f"{name} — {len(todo)} à faire · {done} faite(s)",
-                       "url": f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit", "color": color})
-        lines.append([line(r, today) for r in todo])
-    embeds[-1]["footer"] = {"text": "gras = priorité haute · 🔄 en cours · ⛔ bloqué · ⚠️ en retard\n"
-                                    "Mis à jour chaque matin à 8h. Pour modifier : les Todo Sheets du Drive."}
-    fit(embeds, lines)
-    links = " · ".join(f"[{name}](<https://docs.google.com/spreadsheets/d/{sid}/edit>)" for name, sid, _ in PROJECTS)
-    content = (f"📋 **Todo Le Stud — {DAYS[today.weekday()]} {today.day} {MONTHS[today.month - 1]}** · {total} tâche(s) ouverte(s)\n"
-               f"Sheets : {links} · [Toutes les tâches](<{ALL_TASKS_URL}>)")
-    return {"content": content, "embeds": embeds, "allowed_mentions": {"parse": []}}
+        total += sum(r[2].strip() != "Fait" for r in rows)
+        containers.append(project_container(name, emoji, sheet_id, color, rows, today, budget))
+    header = link_section(f"# 📋 Todo Le Stud\n-# {DAYS[today.weekday()]} {today.day} {MONTHS[today.month - 1]}"
+                          f" · {total} tâche(s) ouverte(s) · mis à jour chaque matin à 8h, on modifie dans les Sheets",
+                          "Toutes les tâches", ALL_TASKS_URL)
+    # Un seul message si tout tient ; sinon les projets passent sur les messages suivants.
+    messages, current = [], [header]
+    for c in containers:
+        n, chars = count(current + [c])
+        if n > COMPONENTS_MAX or chars > TEXT_MAX:
+            messages.append(current)
+            current = []
+        current.append(c)
+    messages.append(current)
+    return [{"flags": IS_COMPONENTS_V2, "components": m, "allowed_mentions": {"parse": []}} for m in messages]
 
 
 def run(dry):
     today = datetime.now(TZ).date()
-    msg = build(today)
+    msgs = build(today)
     if dry:
-        print(json.dumps(msg, ensure_ascii=False, indent=1))
+        for m in msgs:
+            print(json.dumps(m, ensure_ascii=False, indent=1), count(m["components"]))
         return
     d = discord_headers()
     me = http("GET", f"{DISCORD}/users/@me", d)["id"]
     old = [m["id"] for m in http("GET", f"{DISCORD}/channels/{CHANNEL}/messages?limit=50", d) if m["author"]["id"] == me]
-    new = http("POST", f"{DISCORD}/channels/{CHANNEL}/messages", d, msg)["id"]
+    new = [http("POST", f"{DISCORD}/channels/{CHANNEL}/messages", d, m)["id"] for m in msgs]
     for mid in old:  # supprimés après publication : le salon n'est jamais vide
         http("DELETE", f"{DISCORD}/channels/{CHANNEL}/messages/{mid}", d)
-    print(f"{datetime.now(TZ):%Y-%m-%d %H:%M} publié {new}, {len(old)} ancien(s) supprimé(s)")
+    print(f"{datetime.now(TZ):%Y-%m-%d %H:%M} publié {', '.join(new)}, {len(old)} ancien(s) supprimé(s)")
 
 
 UNIT = """[Unit]
