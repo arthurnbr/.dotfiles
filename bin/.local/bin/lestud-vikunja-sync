@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""Synchronise les Todo Google Sheets du Drive « Le Stud » avec Vikunja.
+
+Sens et règles :
+- Une ligne de Sheet concerne Arthur N si « Qui » contient « Arthur N » ou vaut « Tous ».
+  Elle a une tâche Vikunja jumelle dans le projet du même nom ; l'id est dans la colonne G
+  (« ID Vikunja », masquée).
+- Fusion à trois (dernier état synchronisé gardé dans STATE) : un champ modifié d'un seul
+  côté passe de l'autre ; modifié des deux côtés, le Sheet gagne (il fait foi pour le groupe).
+  Champs : titre, fait (Statut « Fait » ↔ done), échéance, priorité. La description Vikunja
+  est générée depuis Notes/Qui/Statut et n'est réécrite que si ceux-ci changent.
+- Tâche créée dans Vikunja (projets ci-dessous) → nouvelle ligne dans le Sheet (Qui = Arthur N).
+- Ligne supprimée ou réassignée à quelqu'un d'autre → la tâche Vikunja est cochée, avec un
+  commentaire. Tâche supprimée dans Vikunja → la ligne reste, sans tâche recréée.
+
+Usage : lestud-vikunja-sync [--dry-run] | install (timer systemd utilisateur, toutes les 15 min)
+Secrets : ~/.secrets/google/gws.json, ~/.secrets/vikunja.env. État : ~/.local/state/lestud-vikunja-sync/.
+"""
+import fcntl
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+ME = "Arthur N"
+PROJECTS = [  # (nom, id du Sheet Todo, id du projet Vikunja)
+    ("Général", "1TxNVgegXsLFXlmfXziCgp-JjUP45evayKYSlidgQmuY", 32),
+    ("Fidélité", "1zFjfgGzmM_DCEw8HNOCb9FoTXciiIkH7UVln8C-gNm8", 33),
+    ("CBDope", "1aLShI1QNbBDmNdzKdJho15iwzZfcjI7KGXlXVMx4Wt4", 34),
+]
+GROUP_SUFFIX = " (groupe)"
+PRIO_TO_VK = {"Haute": 3, "Normale": 2, "Basse": 1}
+TZ = ZoneInfo("Europe/Paris")
+DUE_HOUR = 18  # heure locale posée sur les échéances envoyées à Vikunja
+ID_HEADER = "ID Vikunja (auto, ne pas modifier)"
+HOME = Path.home()
+STATE_DIR = HOME / ".local/state/lestud-vikunja-sync"
+STATE = STATE_DIR / "state.json"
+SHEETS = "https://sheets.googleapis.com/v4/spreadsheets"
+
+# L'IPv6 sortant de certains serveurs maison est cassé vers Google : on force l'IPv4.
+_gai = socket.getaddrinfo
+socket.getaddrinfo = lambda host, port, family=0, *a, **k: _gai(host, port, socket.AF_INET, *a, **k)
+
+
+def http(method, url, headers, body=None, raw=False):
+    data = None if body is None else json.dumps(body).encode()
+    hdrs = {**headers, **({"Content-Type": "application/json"} if data is not None else {})}
+    for attempt in range(4):
+        req = urllib.request.Request(url, data=data, method=method, headers=hdrs)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                payload = r.read()
+                return payload if raw else (json.loads(payload) if payload else {})
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 500, 502, 503, 504) and attempt < 3:
+                time.sleep(2 ** attempt)
+                continue
+            raise RuntimeError(f"{method} {url.split('?')[0]} → {e.code} {e.read()[:300]!r}") from None
+
+
+class Google:
+    def __init__(self):
+        self.cred = json.loads((HOME / ".secrets/google/gws.json").read_text())
+        self.token, self.exp = None, 0.0
+
+    def headers(self):
+        if time.time() > self.exp:
+            form = urllib.parse.urlencode({k: self.cred[k] for k in ("client_id", "client_secret", "refresh_token")} | {"grant_type": "refresh_token"}).encode()
+            with urllib.request.urlopen("https://oauth2.googleapis.com/token", form, timeout=30) as r:
+                tok = json.load(r)
+            self.token, self.exp = tok["access_token"], time.time() + tok["expires_in"] - 120
+        return {"Authorization": f"Bearer {self.token}"}
+
+    def call(self, method, path, body=None):
+        return http(method, SHEETS + path, self.headers(), body)
+
+
+class Vikunja:
+    def __init__(self):
+        env = dict(line.split("=", 1) for line in (HOME / ".secrets/vikunja.env").read_text().splitlines() if "=" in line and not line.startswith("#"))
+        base = env["VIKUNJA_URL"].strip().strip('"').rstrip("/")
+        self.base = base if base.endswith("/api/v1") else base + "/api/v1"
+        self.hdr = {"Authorization": "Bearer " + env["VIKUNJA_TOKEN"].strip().strip('"')}
+
+    def call(self, method, path, body=None):
+        return http(method, self.base + path, self.hdr, body)
+
+    def tasks(self, project_ids):
+        out, page = [], 1
+        flt = urllib.parse.quote("project in " + ",".join(map(str, project_ids)))
+        while True:
+            batch = self.call("GET", f"/tasks?filter={flt}&per_page=250&page={page}")
+            out += batch
+            if len(batch) < 250:
+                return out
+            page += 1
+
+
+# ---- normalisation des deux côtés vers {title, done, due, prio} ----
+
+def concerned(qui):
+    return ME in qui or qui.strip() == "Tous"
+
+
+def sheet_norm(row):
+    title, qui, statut, prio, date = row[0].strip(), row[1], row[2], row[3], row[4].strip()
+    due = ""
+    if date:
+        try:
+            due = datetime.strptime(date, "%d/%m/%Y").strftime("%Y-%m-%d")
+        except ValueError:
+            due = ""
+    return {"title": title, "done": statut == "Fait", "due": due, "prio": PRIO_TO_VK.get(prio, 0)}
+
+
+def vk_norm(t):
+    title = t["title"].strip()
+    if title.endswith(GROUP_SUFFIX):
+        title = title[: -len(GROUP_SUFFIX)].rstrip()
+    due = ""
+    if t.get("due_date") and not t["due_date"].startswith("0001"):
+        due = datetime.fromisoformat(t["due_date"].replace("Z", "+00:00")).astimezone(TZ).strftime("%Y-%m-%d")
+    return {"title": title, "done": bool(t["done"]), "due": due, "prio": min(int(t.get("priority") or 0), 3)}
+
+
+def vk_due(due):
+    if not due:
+        return None
+    local = datetime.strptime(due, "%Y-%m-%d").replace(hour=DUE_HOUR, tzinfo=TZ)
+    return local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def vk_title(title, qui):
+    return title + GROUP_SUFFIX if qui.strip() == "Tous" else title
+
+
+def description(row, project, sheet_id):
+    notes = row[5].strip()
+    html = f"<p>{esc(notes)}</p>" if notes else ""
+    return html + (f"<p>Qui : {esc(row[1])} · Statut dans le Drive : {esc(row[2])}</p>"
+                   f'<p>Le Sheet du groupe fait foi : <a href="https://docs.google.com/spreadsheets/d/{sheet_id}">Todo {project}</a>'
+                   " (synchronisé automatiquement)</p>")
+
+
+def esc(s):
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def to_sheet(n, row):
+    """Applique un état normalisé à une ligne (A:F) ; renvoie les cellules changées {col: valeur}."""
+    cells = {}
+    if n["title"] != row[0].strip():
+        cells["A"] = n["title"]
+    if n["done"] and row[2] != "Fait":
+        cells["C"] = "Fait"
+    elif not n["done"] and row[2] == "Fait":
+        cells["C"] = "À faire"
+    prio = {v: k for k, v in PRIO_TO_VK.items()}.get(n["prio"], "")
+    if PRIO_TO_VK.get(row[3], 0) != n["prio"]:
+        cells["D"] = prio
+    date = datetime.strptime(n["due"], "%Y-%m-%d").strftime("%d/%m/%Y") if n["due"] else ""
+    if sheet_norm(row)["due"] != n["due"]:
+        cells["E"] = date
+    return cells
+
+
+def merge(s, v, b):
+    """Fusion à trois champ par champ ; le Sheet gagne en cas de conflit."""
+    out = {}
+    for k in s:
+        if b is None or s[k] != b[k]:
+            out[k] = s[k]
+        elif v[k] != b[k]:
+            out[k] = v[k]
+        else:
+            out[k] = s[k]
+    return out
+
+
+# ---- synchro ----
+
+def ensure_id_column(g, sheet_id):
+    meta = g.call("GET", f"/{sheet_id}?fields=sheets(properties(sheetId,title,gridProperties),basicFilter(range))")
+    sheet = next(s for s in meta["sheets"] if s["properties"]["title"] == "Todo")
+    gid, cols = sheet["properties"]["sheetId"], sheet["properties"]["gridProperties"]["columnCount"]
+    reqs = []
+    if cols < 7:
+        reqs.append({"appendDimension": {"sheetId": gid, "dimension": "COLUMNS", "length": 7 - cols}})
+    rng = sheet.get("basicFilter", {}).get("range", {})
+    if rng.get("endColumnIndex", 0) < 7:
+        reqs.append({"setBasicFilter": {"filter": {"range": {"sheetId": gid, "startRowIndex": 0, "endRowIndex": 300, "startColumnIndex": 0, "endColumnIndex": 7}}}})
+    if reqs:
+        reqs.append({"updateDimensionProperties": {"range": {"sheetId": gid, "dimension": "COLUMNS", "startIndex": 6, "endIndex": 7}, "properties": {"hiddenByUser": True, "pixelSize": 90}, "fields": "hiddenByUser,pixelSize"}})
+        g.call("POST", f"/{sheet_id}:batchUpdate", {"requests": reqs})
+        g.call("PUT", f"/{sheet_id}/values/Todo!G1?valueInputOption=RAW", {"values": [[ID_HEADER]]})
+
+
+def run(dry):
+    g, vk = Google(), Vikunja()
+    state = json.loads(STATE.read_text()) if STATE.exists() else {"links": {}, "muted": []}
+    links, muted = state["links"], set(state["muted"])
+    by_project = {pid: name for name, _, pid in PROJECTS}
+    vk_tasks = {str(t["id"]): t for t in vk.tasks(list(by_project))}
+    log = []
+    seen = set()
+
+    def vk_update(tid, changes):
+        task = dict(vk_tasks[tid])  # Vikunja remplace la tâche entière : on renvoie l'objet complet
+        task.update(changes)
+        if not dry:
+            vk_tasks[tid] = vk.call("POST", f"/tasks/{tid}", task)
+
+    for project, sheet_id, pid in PROJECTS:
+        ensure_id_column(g, sheet_id)  # colonne G masquée ; sans effet si elle existe déjà
+        values = g.call("GET", f"/{sheet_id}/values/Todo!A2:G300").get("values", [])
+        rows = [(i + 2, (r + [""] * 7)[:7]) for i, r in enumerate(values) if r and r[0].strip()]
+        writes = []  # (A1, valeur)
+        appended = []
+        linked_ids = {r[6].strip() for _, r in rows if r[6].strip()}
+        # Rattachement par titre des tâches Vikunja non liées (premier passage, tâches recréées).
+        free_vk = {vk_norm(t)["title"]: tid for tid, t in vk_tasks.items()
+                   if t["project_id"] == pid and tid not in linked_ids and tid not in links and tid not in muted}
+
+        for rownum, row in rows:
+            tid = row[6].strip()
+            s = sheet_norm(row)
+            if not tid and concerned(row[1]) and s["title"] in free_vk:
+                tid = free_vk.pop(s["title"])
+                writes.append((f"G{rownum}", tid))
+                log.append(f"[{project}] lié par titre : {s['title']} ↔ #{tid}")
+            if not tid:
+                if concerned(row[1]) and not s["done"]:
+                    body = {"title": vk_title(s["title"], row[1]), "description": description(row, project, sheet_id),
+                            "priority": s["prio"], "due_date": vk_due(s["due"])}
+                    log.append(f"[{project}] créée dans Vikunja : {s['title']}")
+                    if not dry:
+                        t = vk.call("PUT", f"/projects/{pid}/tasks", body)
+                        tid = str(t["id"])
+                        vk_tasks[tid] = t
+                        writes.append((f"G{rownum}", tid))
+                        links[tid] = {"base": s, "desc": body["description"]}
+                        seen.add(tid)
+                continue
+            seen.add(tid)
+            if tid in muted:
+                continue
+            if tid not in vk_tasks:
+                if tid in links:  # supprimée dans Vikunja (ou déplacée hors des projets suivis) : on ne recrée pas
+                    log.append(f"[{project}] #{tid} disparue de Vikunja : ligne gardée, plus synchronisée")
+                    muted.add(tid)
+                    links.pop(tid, None)
+                continue
+            t = vk_tasks[tid]
+            if not concerned(row[1]):
+                if not t["done"]:
+                    log.append(f"[{project}] réassignée à {row[1] or 'personne'} : #{tid} cochée dans Vikunja")
+                    vk_update(tid, {"done": True})
+                    if not dry:
+                        vk.call("PUT", f"/tasks/{tid}/comments", {"comment": f"Réassignée à {row[1] or 'personne'} dans le Drive : retirée de ta liste."})
+                links.pop(tid, None)
+                writes.append((f"G{rownum}", ""))
+                continue
+            link = links.get(tid, {})
+            base = link.get("base")
+            v = vk_norm(t)
+            m = merge(s, v, base)
+            cells = to_sheet(m, row)
+            if cells:
+                log.append(f"[{project}] Drive ligne {rownum} ← Vikunja #{tid} : {', '.join(cells)}")
+                writes += [(f"{col}{rownum}", val) for col, val in cells.items()]
+                row = row[:]
+                for col, val in cells.items():
+                    row["ABCDE".index(col)] = val
+            changes = {}
+            if vk_title(m["title"], row[1]) != t["title"].strip():
+                changes["title"] = vk_title(m["title"], row[1])
+            if m["done"] != v["done"]:
+                changes["done"] = m["done"]
+            if m["due"] != v["due"]:
+                changes["due_date"] = vk_due(m["due"])
+            if m["prio"] != v["prio"]:
+                changes["priority"] = m["prio"]
+            desc = description(row, project, sheet_id)
+            if desc != link.get("desc"):
+                changes["description"] = desc
+            if changes:
+                log.append(f"[{project}] Vikunja #{tid} ← Drive : {', '.join(changes)}")
+                vk_update(tid, changes)
+            links[tid] = {"base": m, "desc": desc}
+
+        # Tâches Vikunja du projet sans ligne : créées dans Vikunja, ou ligne supprimée du Drive.
+        for tid, t in vk_tasks.items():
+            if t["project_id"] != pid or tid in seen or tid in muted:
+                continue
+            if tid in links:
+                if not t["done"]:
+                    log.append(f"[{project}] ligne supprimée du Drive : #{tid} cochée dans Vikunja")
+                    vk_update(tid, {"done": True})
+                    if not dry:
+                        vk.call("PUT", f"/tasks/{tid}/comments", {"comment": "Ligne supprimée du Todo du Drive."})
+                links.pop(tid)
+                continue
+            if t["done"]:
+                continue
+            v = vk_norm(t)
+            prio = {v2: k for k, v2 in PRIO_TO_VK.items()}.get(v["prio"], "")
+            date = datetime.strptime(v["due"], "%Y-%m-%d").strftime("%d/%m/%Y") if v["due"] else ""
+            row = [v["title"], ME, "À faire", prio, date, "Ajoutée depuis Vikunja", tid]
+            appended.append(row)
+            log.append(f"[{project}] ajoutée au Drive depuis Vikunja : {v['title']} (#{tid})")
+            # La description écrite dans Vikunja reste la sienne tant que les Notes du Drive ne changent pas.
+            links[tid] = {"base": sheet_norm(row), "desc": description(row, project, sheet_id)}
+
+        if dry:
+            continue
+        if writes:
+            g.call("POST", f"/{sheet_id}/values:batchUpdate", {"valueInputOption": "USER_ENTERED",
+                   "data": [{"range": f"Todo!{a1}", "values": [[val]]} for a1, val in writes]})
+        if appended:
+            g.call("POST", f"/{sheet_id}/values/Todo!A1:append?valueInputOption=USER_ENTERED&insertDataOption=OVERWRITE", {"values": appended})
+
+    if not dry:
+        state = {"links": links, "muted": sorted(muted)}
+        tmp = STATE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1))
+        tmp.replace(STATE)
+    stamp = datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
+    print(f"{stamp} {'(dry-run) ' if dry else ''}{len(log)} changement(s)")
+    for line in log:
+        print("  " + line)
+
+
+UNIT = """[Unit]
+Description=Le Stud : synchro Todo Google Sheets <-> Vikunja
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/lestud-vikunja-sync
+Nice=10
+"""
+TIMER = """[Unit]
+Description=Le Stud : synchro Drive <-> Vikunja toutes les 15 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
+
+
+def install():
+    d = HOME / ".config/systemd/user"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "lestud-vikunja-sync.service").write_text(UNIT)
+    (d / "lestud-vikunja-sync.timer").write_text(TIMER)
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "--user", "enable", "--now", "lestud-vikunja-sync.timer"], check=True)
+    print("Timer installé : systemctl --user list-timers lestud-vikunja-sync.timer ; journal : journalctl --user -u lestud-vikunja-sync")
+
+
+def main():
+    if sys.argv[1:] == ["install"]:
+        return install()
+    dry = "--dry-run" in sys.argv[1:]
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(STATE_DIR / "lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Une synchro tourne déjà.")
+            return
+        run(dry)
+
+
+if __name__ == "__main__":
+    main()
