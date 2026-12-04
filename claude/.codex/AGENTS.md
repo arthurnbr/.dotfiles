@@ -1,4 +1,4 @@
-# Instructions globales (Codex, OMP)
+# Instructions globales (Codex, OMP, Antigravity)
 
 ## Mémoire persistante (2brain)
 
@@ -30,5 +30,7 @@ Si `~/2brain/START.md` est absent (machine pas amorcée), relancer `setup*.sh`.
 
 Ce fichier est géré par GNU Stow depuis `~/.dotfiles` (package `claude`,
 source : `~/.dotfiles/claude/.codex/AGENTS.md`) ; OMP le lit via
-`~/.omp/agent/AGENTS.md` (symlink du package `omp`). Après modification,
-commit + push dans `~/.dotfiles` pour synchroniser les autres machines.
+`~/.omp/agent/AGENTS.md` (symlink du package `omp`) et Antigravity via
+`~/.gemini/config/AGENTS.md` (symlink du package `antigravity`). Après
+modification, commit + push dans `~/.dotfiles` pour synchroniser les autres
+machines.

@@ -7,7 +7,7 @@ if [ "$EUID" -eq 0 ]; then
 fi
 
 DOTFILES_DIR="$(cd "$(dirname "$0")" && pwd)"
-PACKAGES=(zsh tmux ghostty zed git claude omp hypr starship nvim bin herdr ssh omarchy)
+PACKAGES=(zsh tmux ghostty zed git claude omp antigravity hypr starship nvim bin herdr ssh omarchy)
 
 # ── Omarchy 4 awareness ───────────────────────────────────────────────
 # On Omarchy we drive installs through `omarchy pkg`, which missing-checks
@@ -102,9 +102,9 @@ fi
 # ──────────────────────────────────────────
 echo "==> Stowing dotfiles..."
 cd "$DOTFILES_DIR"
-# herdr-app writes its state (shared.json, view.json, data/) next to its config: real folders,
-# so stow links only the files and mods/<name>/, never the whole herdr-app folder into the repo.
-mkdir -p "$HOME/.config/herdr-app/mods" "$HOME/.config/herdr-app/layouts"
+# herdr-app and .gemini/config write machine-local state next to their config: real folders,
+# so stow links only the individual files/symlinks, never the whole folder into the repo.
+mkdir -p "$HOME/.config/herdr-app/mods" "$HOME/.config/herdr-app/layouts" "$HOME/.gemini/config"
 for pkg in "${PACKAGES[@]}"; do
   echo "  - $pkg"
   stow -v --target="$HOME" --restow "$pkg"

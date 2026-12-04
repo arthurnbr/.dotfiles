@@ -8,7 +8,7 @@ fi
 
 DOTFILES_DIR="$(cd "$(dirname "$0")" && pwd)"
 # Headless server subset — GUI packages (ghostty, zed, hypr, keyd, karabiner) are intentionally excluded.
-PACKAGES=(zsh tmux git claude omp starship nvim bin herdr ssh)
+PACKAGES=(zsh tmux git claude omp antigravity starship nvim bin herdr ssh)
 
 echo "==> Dotfiles setup (Debian) from $DOTFILES_DIR"
 
@@ -94,9 +94,9 @@ for f in .zshrc .gitconfig; do
 done
 echo "==> Stowing dotfiles..."
 cd "$DOTFILES_DIR"
-# herdr-app writes its state (shared.json, view.json, data/) next to its config: real folders,
-# so stow links only the files and mods/<name>/, never the whole herdr-app folder into the repo.
-mkdir -p "$HOME/.config/herdr-app/mods" "$HOME/.config/herdr-app/layouts"
+# herdr-app and .gemini/config write machine-local state next to their config: real folders,
+# so stow links only the individual files/symlinks, never the whole folder into the repo.
+mkdir -p "$HOME/.config/herdr-app/mods" "$HOME/.config/herdr-app/layouts" "$HOME/.gemini/config"
 for pkg in "${PACKAGES[@]}"; do
   echo "  - $pkg"
   stow_opts=()

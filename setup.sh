@@ -2,7 +2,7 @@
 set -euo pipefail
 
 DOTFILES_DIR="$(cd "$(dirname "$0")" && pwd)"
-PACKAGES=(zsh tmux ghostty zed git karabiner claude omp starship nvim bin herdr ssh)
+PACKAGES=(zsh tmux ghostty zed git karabiner claude omp antigravity starship nvim bin herdr ssh)
 
 echo "==> Dotfiles setup from $DOTFILES_DIR"
 
@@ -50,9 +50,9 @@ fi
 # ──────────────────────────────────────────
 echo "==> Stowing dotfiles..."
 cd "$DOTFILES_DIR"
-# herdr-app writes its state (shared.json, view.json, data/) next to its config: real folders,
-# so stow links only the files and mods/<name>/, never the whole herdr-app folder into the repo.
-mkdir -p "$HOME/.config/herdr-app/mods" "$HOME/.config/herdr-app/layouts"
+# herdr-app and .gemini/config write machine-local state next to their config: real folders,
+# so stow links only the individual files/symlinks, never the whole folder into the repo.
+mkdir -p "$HOME/.config/herdr-app/mods" "$HOME/.config/herdr-app/layouts" "$HOME/.gemini/config"
 for pkg in "${PACKAGES[@]}"; do
   echo "  - $pkg"
   stow -v --target="$HOME" --restow "$pkg"
