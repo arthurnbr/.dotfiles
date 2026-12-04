@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# Enregistre les serveurs MCP d'Arthur dans OMP (~/.omp/agent/mcp.json)
+# et Antigravity (~/.gemini/config/mcp_config.json).
+# Idempotent ; sans secret versionné (les tokens HTTP pour Antigravity sont
+# lus depuis ~/.secrets/*.env au moment du run et écrits en 0600 localement).
+set -euo pipefail
+umask 077
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "mcp-agents: jq absent — ajoute les serveurs à la main (cf. ~/.claude/mcp-servers/*/mcp.example.json)" >&2
+  exit 0
+fi
+
+read_env_val() {
+  local file="$1" key="$2" raw=""
+  [ -r "$file" ] || return 0
+  raw="$(sed -n "s/^[[:space:]]*${key}=//p" "$file" | head -n 1 | tr -d '\r')"
+  # Strip optional matching single or double quotes.
+  case "$raw" in
+    \"*\") raw="${raw#\"}"; raw="${raw%\"}" ;;
+    \'*\') raw="${raw#\'}"; raw="${raw%\'}" ;;
+  esac
+  printf '%s' "$raw"
+}
+
+ensure_mcp_json() {
+  local path="$1"
+  mkdir -p "$(dirname "$path")"
+  if [ ! -s "$path" ] || ! jq -e 'type == "object" and (.mcpServers | type == "object")' "$path" >/dev/null 2>&1; then
+    printf '{"mcpServers":{}}\n' >"$path"
+  fi
+  chmod 600 "$path"
+}
+
+apply_jq() {
+  local path="$1"; shift
+  local tmp
+  tmp="$(mktemp)"
+  if jq "$@" "$path" >"$tmp"; then
+    mv "$tmp" "$path"
+    chmod 600 "$path"
+  else
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+HAS_UVX=0
+if command -v uvx >/dev/null 2>&1 || [ -x "$HOME/.local/bin/uvx" ]; then
+  HAS_UVX=1
+fi
+
+# ── 1. OMP (~/.omp/agent/mcp.json) ─────────────────────────────────────────────
+OMP_MCP="$HOME/.omp/agent/mcp.json"
+ensure_mcp_json "$OMP_MCP"
+
+for srv in dolibarr vikunja discord; do
+  script="$HOME/.claude/mcp-servers/$srv/server.mjs"
+  [ -f "$script" ] || continue
+  apply_jq "$OMP_MCP" --arg name "$srv" --arg s "$script" \
+    '.mcpServers[$name] = {type:"stdio", command:"node", args:[$s]}'
+done
+
+if [ -f "$HOME/.claude/mcp-servers/notion/run.sh" ]; then
+  apply_jq "$OMP_MCP" --arg s "$HOME/.claude/mcp-servers/notion/run.sh" \
+    '.mcpServers.notion = {type:"stdio", command:"sh", args:[$s]}'
+fi
+
+if [ "$HAS_UVX" -eq 1 ] && [ -f "$HOME/.claude/mcp-servers/google/launch.sh" ]; then
+  apply_jq "$OMP_MCP" --arg s "$HOME/.claude/mcp-servers/google/launch.sh" \
+    '.mcpServers.google = {type:"stdio", command:"bash", args:[$s]}'
+fi
+
+# Remote MCP servers: OMP resolves !shell headers at runtime from ~/.secrets.
+apply_jq "$OMP_MCP" \
+  '.mcpServers.gdp = {type:"http", url:"https://planner.eduvia.dev/api/mcp",
+     headers:{Authorization:"!printf '\''Bearer %s'\'' \"$(sed -n '\''s/^EDUVIA_AGENT_TOKEN=//p'\'' \"$HOME/.secrets/eduplanner.env\")\""}}
+   | .mcpServers.cloudinary = {type:"http", url:"https://asset-management.mcp.cloudinary.com/mcp",
+     headers:{"cloudinary-url":"!sed -n '\''s/^CLOUDINARY_URL=//p'\'' \"$HOME/.secrets/cloudinary.env\""}}'
+
+# ── 2. Antigravity (~/.gemini/config/mcp_config.json) ──────────────────────────
+# Schema Antigravity : pas de clé "type" ; command/args (stdio) ou url/headers (Streamable HTTP).
+AGY_MCP="$HOME/.gemini/config/mcp_config.json"
+ensure_mcp_json "$AGY_MCP"
+
+for srv in dolibarr vikunja discord; do
+  script="$HOME/.claude/mcp-servers/$srv/server.mjs"
+  [ -f "$script" ] || continue
+  apply_jq "$AGY_MCP" --arg name "$srv" --arg s "$script" \
+    '.mcpServers[$name] = {command:"node", args:[$s]}'
+done
+
+if [ -f "$HOME/.claude/mcp-servers/notion/run.sh" ]; then
+  apply_jq "$AGY_MCP" --arg s "$HOME/.claude/mcp-servers/notion/run.sh" \
+    '.mcpServers.notion = {command:"sh", args:[$s]}'
+fi
+
+if [ "$HAS_UVX" -eq 1 ] && [ -f "$HOME/.claude/mcp-servers/google/launch.sh" ]; then
+  apply_jq "$AGY_MCP" --arg s "$HOME/.claude/mcp-servers/google/launch.sh" \
+    '.mcpServers.google = {command:"bash", args:[$s]}'
+fi
+
+if [ -d "$HOME/.agents/skills/reverse-engineer-anything" ]; then
+  apply_jq "$AGY_MCP" \
+    '.mcpServers.rea = {command:"npx", args:["-y", "rea-agents@6.7.0", "mcp"]}'
+fi
+
+# Remote HTTP MCP servers: Antigravity does not eval !shell in headers,
+# so inject resolved values locally (file is 0600, outside git).
+EDUVIA_TOKEN="$(read_env_val "$HOME/.secrets/eduplanner.env" "EDUVIA_AGENT_TOKEN")"
+if [ -n "$EDUVIA_TOKEN" ]; then
+  MCP_HDR_VAL="Bearer $EDUVIA_TOKEN" apply_jq "$AGY_MCP" \
+    '.mcpServers.gdp = {url:"https://planner.eduvia.dev/api/mcp", headers:{Authorization:env.MCP_HDR_VAL}}'
+fi
+
+CLOUDINARY_VAL="$(read_env_val "$HOME/.secrets/cloudinary.env" "CLOUDINARY_URL")"
+if [ -n "$CLOUDINARY_VAL" ]; then
+  MCP_HDR_VAL="$CLOUDINARY_VAL" apply_jq "$AGY_MCP" \
+    '.mcpServers.cloudinary = {url:"https://asset-management.mcp.cloudinary.com/mcp", headers:{"cloudinary-url":env.MCP_HDR_VAL}}'
+fi
+
+omp_list="$(jq -r '.mcpServers | keys | join(", ")' "$OMP_MCP")"
+agy_list="$(jq -r '.mcpServers | keys | join(", ")' "$AGY_MCP")"
+echo "mcp-agents: OMP -> [$omp_list]"
+echo "mcp-agents: Antigravity -> [$agy_list]"

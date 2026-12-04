@@ -129,31 +129,7 @@ for _ep in "$HOME/Documents/eduvia/eduplanner" "$HOME/eduvia/eduplanner"; do
   if [ -d "$_ep/docs/agents/gdp" ]; then ln -sfn "$_ep/docs/agents/gdp" "$HOME/.claude/skills/gdp"; break; fi
 done
 
-echo "==> Registering local MCP servers for OMP..."
-OMP_MCP="$HOME/.omp/agent/mcp.json"
-if command -v jq >/dev/null 2>&1; then
-  [ -f "$OMP_MCP" ] || echo '{"mcpServers":{}}' >"$OMP_MCP"
-  for srv in dolibarr vikunja; do
-    script="$HOME/.claude/mcp-servers/$srv/server.mjs"   # resolved absolute (OMP does not reliably expand ${HOME} in args)
-    tmp="$(mktemp)"
-    if jq --arg name "$srv" --arg s "$script" \
-         '.mcpServers[$name] = {type:"stdio", command:"node", args:[$s]}' \
-         "$OMP_MCP" >"$tmp"; then mv "$tmp" "$OMP_MCP"; else rm -f "$tmp"; fi
-  done
-  tmp="$(mktemp)"   # notion: npx wrapper that loads ~/.secrets/notion.env
-  if jq --arg s "$HOME/.claude/mcp-servers/notion/run.sh" \
-       '.mcpServers.notion = {type:"stdio", command:"sh", args:[$s]}' \
-       "$OMP_MCP" >"$tmp"; then mv "$tmp" "$OMP_MCP"; else rm -f "$tmp"; fi
-  # Remote MCP servers: auth read at runtime from ~/.secrets (no secret lands in mcp.json).
-  tmp="$(mktemp)"
-  if jq '.mcpServers.gdp = {type:"http", url:"https://planner.eduvia.dev/api/mcp",
-           headers:{Authorization:"!printf '\''Bearer %s'\'' \"$(sed -n '\''s/^EDUVIA_AGENT_TOKEN=//p'\'' \"$HOME/.secrets/eduplanner.env\")\""}}
-         | .mcpServers.cloudinary = {type:"http", url:"https://asset-management.mcp.cloudinary.com/mcp",
-           headers:{"cloudinary-url":"!sed -n '\''s/^CLOUDINARY_URL=//p'\'' \"$HOME/.secrets/cloudinary.env\""}}' \
-       "$OMP_MCP" >"$tmp"; then mv "$tmp" "$OMP_MCP"; else rm -f "$tmp"; fi
-else
-  echo "   (jq absent — add servers by hand, cf. ~/.claude/mcp-servers/*/mcp.example.json)"
-fi
+# MCP registration runs right after Seafile secrets bootstrap below (mcp-agents).
 
 echo "==> Seafile secrets bootstrap..."
 SEAFILE_CLIENT_DIR="$HOME/seafile-client"
@@ -250,6 +226,12 @@ EOF
   sudo loginctl enable-linger "$USER" >/dev/null 2>&1 || true
 fi
 mkdir -p "$HOME/2brain-scratch"   # local, jamais synchronisé (travail jetable des agents)
+
+# MCP servers for OMP and Antigravity (reads ~/.secrets for HTTP headers).
+if [ -x "$DOTFILES_DIR/bin/.local/bin/mcp-agents" ]; then
+  echo "==> Registering MCP servers (OMP & Antigravity)..."
+  "$DOTFILES_DIR/bin/.local/bin/mcp-agents" || true
+fi
 
 # ── Gitea (tea) login for project management (Eduvia) ──────────────────
 # Wire `tea` to git.eduvia.dev from ~/.secrets/gitea.env (no-op until synced).

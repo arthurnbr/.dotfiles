@@ -132,24 +132,7 @@ echo "==> Linking skills for OMP..."
 mkdir -p "$HOME/.omp/agent"
 ln -sfn "$HOME/.claude/skills" "$HOME/.omp/agent/skills"
 
-echo "==> Registering local MCP servers for OMP..."
-OMP_MCP="$HOME/.omp/agent/mcp.json"
-if command -v jq >/dev/null 2>&1; then
-  [ -f "$OMP_MCP" ] || echo '{"mcpServers":{}}' >"$OMP_MCP"
-  for srv in dolibarr vikunja; do
-    script="$HOME/.claude/mcp-servers/$srv/server.mjs"   # resolved absolute (OMP does not reliably expand ${HOME} in args)
-    tmp="$(mktemp)"
-    if jq --arg name "$srv" --arg s "$script" \
-         '.mcpServers[$name] = {type:"stdio", command:"node", args:[$s]}' \
-         "$OMP_MCP" >"$tmp"; then mv "$tmp" "$OMP_MCP"; else rm -f "$tmp"; fi
-  done
-  tmp="$(mktemp)"   # notion: npx wrapper that loads ~/.secrets/notion.env
-  if jq --arg s "$HOME/.claude/mcp-servers/notion/run.sh" \
-       '.mcpServers.notion = {type:"stdio", command:"sh", args:[$s]}' \
-       "$OMP_MCP" >"$tmp"; then mv "$tmp" "$OMP_MCP"; else rm -f "$tmp"; fi
-else
-  echo "   (jq absent — ajoute les serveurs à la main, cf. ~/.claude/mcp-servers/*/mcp.example.json)"
-fi
+# MCP registration runs right after Seafile secrets bootstrap below (mcp-agents).
 
 echo "==> Seafile secrets bootstrap..."
 SEAFILE_CLIENT_DIR="$HOME/seafile-client"
@@ -228,6 +211,12 @@ if [ -d "$SEAFILE_2BRAIN_DIR" ]; then
   fi
 fi
 mkdir -p "$HOME/2brain-scratch"   # local, jamais synchronisé (travail jetable des agents)
+
+# MCP servers for OMP and Antigravity (reads ~/.secrets for HTTP headers).
+if [ -x "$DOTFILES_DIR/bin/.local/bin/mcp-agents" ]; then
+  echo "==> Registering MCP servers (OMP & Antigravity)..."
+  "$DOTFILES_DIR/bin/.local/bin/mcp-agents" || true
+fi
 
 # ──────────────────────────────────────────
 # 5c. Gitea (tea) login for project management (Eduvia)
