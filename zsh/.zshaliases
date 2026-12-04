@@ -70,6 +70,7 @@ alias fmo="OPEN=true foreman start"
 
 alias calude="claude --dangerously-skip-permissions"
 alias claude="claude --dangerously-skip-permissions"
+alias agy="agy --dangerously-skip-permissions"
 
 alias wake-serv-2="wakeonlan 74:56:3c:37:95:15"
 
