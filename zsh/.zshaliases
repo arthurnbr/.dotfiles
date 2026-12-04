@@ -75,7 +75,21 @@ alias agy="agy --dangerously-skip-permissions"
 alias wake-serv-2="wakeonlan 74:56:3c:37:95:15"
 
 "eduvia-env"(){
-  command ~/Documents/eduvia/tools/env/eduvia-env "$@"
+  local bin candidate
+  for candidate in \
+    "${EDUVIA_DIR:+$EDUVIA_DIR/tools/env/eduvia-env}" \
+    "$HOME/Documents/eduvia/tools/env/eduvia-env" \
+    "$HOME/eduvia/tools/env/eduvia-env"; do
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+      bin="$candidate"
+      break
+    fi
+  done
+  if [ -z "$bin" ]; then
+    echo "eduvia-env: introuvable (~/Documents/eduvia ou ~/eduvia)" >&2
+    return 127
+  fi
+  command "$bin" "$@"
   local ret=$?
   if [ -f "$HOME/.eduvia-env-cd" ]; then
     local target
