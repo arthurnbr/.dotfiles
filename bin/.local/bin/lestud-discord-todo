@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publie l'état des Todo du Drive « Le Stud » dans le salon Discord #📋・todo.
+"""Publie l'état des Todo du Drive « Studio 4S » dans le salon Discord #📋・todo.
 
 Le salon ne montre que l'état du jour : chaque passage publie le nouveau message puis supprime
 les anciens messages du bot. Mise en page en composants Discord (V2) : un bloc par projet, tâches
@@ -25,10 +25,10 @@ from zoneinfo import ZoneInfo
 PROJECTS = [  # (nom, emoji, id du Sheet Todo, couleur du bloc)
     ("Général", "🏠", "1TxNVgegXsLFXlmfXziCgp-JjUP45evayKYSlidgQmuY", 0x5865F2),
     ("Fidélité", "🎯", "1zFjfgGzmM_DCEw8HNOCb9FoTXciiIkH7UVln8C-gNm8", 0xF1C40F),
-    ("CBDope", "🌿", "1aLShI1QNbBDmNdzKdJho15iwzZfcjI7KGXlXVMx4Wt4", 0x2ECC71),
+    ("cbdodo", "🌿", "1aLShI1QNbBDmNdzKdJho15iwzZfcjI7KGXlXVMx4Wt4", 0x2ECC71),
 ]
 ALL_TASKS_URL = "https://docs.google.com/spreadsheets/d/1TxNVgegXsLFXlmfXziCgp-JjUP45evayKYSlidgQmuY/edit#gid=878687895"
-CHANNEL = "1578112660640108757"  # #📋・todo du serveur « le stud », lecture seule pour @everyone
+CHANNEL = "1578112660640108757"  # #📋・todo du serveur « Studio 4S », lecture seule pour @everyone
 TZ = ZoneInfo("Europe/Paris")
 HOME = Path.home()
 SHEETS = "https://sheets.googleapis.com/v4/spreadsheets"

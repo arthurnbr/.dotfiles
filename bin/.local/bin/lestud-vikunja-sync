@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Synchronise les Todo Google Sheets du Drive « Le Stud » avec Vikunja.
+"""Synchronise les Todo Google Sheets du Drive « Studio 4S » avec Vikunja.
 
 Sens et règles :
 - Une ligne de Sheet concerne Arthur N si « Qui » contient « Arthur N » ou vaut « Tous ».
@@ -34,7 +34,7 @@ ME = "Arthur N"
 PROJECTS = [  # (nom, id du Sheet Todo, id du projet Vikunja)
     ("Général", "1TxNVgegXsLFXlmfXziCgp-JjUP45evayKYSlidgQmuY", 32),
     ("Fidélité", "1zFjfgGzmM_DCEw8HNOCb9FoTXciiIkH7UVln8C-gNm8", 33),
-    ("CBDope", "1aLShI1QNbBDmNdzKdJho15iwzZfcjI7KGXlXVMx4Wt4", 34),
+    ("cbdodo", "1aLShI1QNbBDmNdzKdJho15iwzZfcjI7KGXlXVMx4Wt4", 34),
 ]
 GROUP_SUFFIX = " (groupe)"
 PRIO_TO_VK = {"Haute": 3, "Normale": 2, "Basse": 1}
